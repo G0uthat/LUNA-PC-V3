@@ -560,6 +560,8 @@ export interface FriendPeer {
   peerCode: string;
   displayName: string;
   accentColor: string;
+  avatarUrl?: string;
+  avatarUpdatedAt?: number;
   readingBookTitle: string;
   readingProgressPct: number;
   isOnline: boolean;

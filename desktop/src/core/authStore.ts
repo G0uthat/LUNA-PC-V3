@@ -31,7 +31,10 @@ interface PersistedOnboarding {
 
 interface PersistedProfileMeta {
   displayName?: string;
+  hasCustomDisplayName?: boolean;
   displayNameUpdatedAt?: string;
+  customAvatarDataUrl?: string;
+  avatarUpdatedAt?: string;
   devices?: DeviceRecord[];
   lastKnownUser?: CloudUser | null;
 }
@@ -212,7 +215,22 @@ export function connectAccountSession(params: {
 }): void {
   const meta = readProfileMeta();
   const cleanName = sanitizeDisplayName(params.name) || params.email.split('@')[0] || 'Usuario Luma';
-  const resolvedDisplayName = sanitizeDisplayName(meta.displayName || '') || cleanName;
+  const sameAccount =
+    Boolean(meta.lastKnownUser?.email) &&
+    meta.lastKnownUser?.email.toLowerCase() === params.email.toLowerCase();
+  const keepCustomName =
+    sameAccount &&
+    Boolean(meta.hasCustomDisplayName) &&
+    Boolean(sanitizeDisplayName(meta.displayName || ''));
+  const resolvedDisplayName = keepCustomName
+    ? sanitizeDisplayName(meta.displayName || '')
+    : cleanName;
+
+  const customAvatar =
+    sameAccount && meta.customAvatarDataUrl?.startsWith('data:image/')
+      ? meta.customAvatarDataUrl
+      : undefined;
+  const resolvedAvatarUrl = customAvatar || params.avatarUrl;
   const nowIso = new Date().toISOString();
 
   const user: CloudUser = {
@@ -220,7 +238,10 @@ export function connectAccountSession(params: {
     email: params.email,
     name: cleanName,
     displayName: resolvedDisplayName,
-    avatarUrl: params.avatarUrl,
+    avatarUrl: resolvedAvatarUrl,
+    googleAvatarUrl: params.avatarUrl,
+    hasCustomAvatar: Boolean(customAvatar),
+    avatarUpdatedAt: meta.avatarUpdatedAt ?? nowIso,
     provider: params.provider,
   };
 
@@ -236,7 +257,10 @@ export function connectAccountSession(params: {
   writeOnboarding({ welcomeCompleted: true, skippedOffline: false });
   writeProfileMeta({
     displayName: resolvedDisplayName,
-    displayNameUpdatedAt: meta.displayNameUpdatedAt ?? nowIso,
+    hasCustomDisplayName: keepCustomName,
+    displayNameUpdatedAt: keepCustomName ? meta.displayNameUpdatedAt ?? nowIso : nowIso,
+    customAvatarDataUrl: customAvatar,
+    avatarUpdatedAt: meta.avatarUpdatedAt ?? nowIso,
     devices: nextDevices,
     lastKnownUser: user,
   });
@@ -281,16 +305,55 @@ export function updateAccountDisplayName(newName: string): void {
   if (!clean) return;
   const nowIso = new Date().toISOString();
   const meta = readProfileMeta();
+  const nextUser = state.user ? { ...state.user, displayName: clean } : null;
   writeProfileMeta({
     ...meta,
     displayName: clean,
+    hasCustomDisplayName: true,
     displayNameUpdatedAt: nowIso,
+    lastKnownUser: nextUser ?? meta.lastKnownUser,
   });
   emit({
     ...state,
-    user: state.user ? { ...state.user, displayName: clean } : null,
+    user: nextUser,
     profileUpdatedAt: nowIso,
   });
+}
+
+/**
+ * Actualiza la foto de perfil personalizada de la cuenta (o restaura la de Google si es undefined).
+ */
+export function updateAccountAvatar(avatarDataUrl?: string): void {
+  const clean =
+    avatarDataUrl && avatarDataUrl.startsWith('data:image/') ? avatarDataUrl : undefined;
+  const nowIso = new Date().toISOString();
+  const meta = readProfileMeta();
+  const nextAvatarUrl = clean ?? state.user?.googleAvatarUrl;
+  const nextUser = state.user
+    ? {
+        ...state.user,
+        avatarUrl: nextAvatarUrl,
+        hasCustomAvatar: Boolean(clean),
+        avatarUpdatedAt: nowIso,
+      }
+    : null;
+
+  writeProfileMeta({
+    ...meta,
+    customAvatarDataUrl: clean,
+    avatarUpdatedAt: nowIso,
+    lastKnownUser: nextUser ?? meta.lastKnownUser,
+  });
+
+  emit({
+    ...state,
+    user: nextUser,
+    profileUpdatedAt: nowIso,
+  });
+}
+
+export function resetAccountAvatarToGoogle(): void {
+  updateAccountAvatar(undefined);
 }
 
 /** Renombra un dispositivo conectado (por ejemplo "Laptop de estudio") */

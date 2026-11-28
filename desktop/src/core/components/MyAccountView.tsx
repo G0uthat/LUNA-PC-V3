@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Camera,
   Check,
   Cloud,
   ExternalLink,
@@ -8,6 +9,7 @@ import {
   LogOut,
   Monitor,
   Pencil,
+  RotateCcw,
   Smartphone,
   Sparkles,
   Trash2,
@@ -15,13 +17,17 @@ import {
 import { AuthSessionState, DeviceRecord } from '../types';
 import { LUMA_CORE_CONFIG } from '../config';
 import { GoogleSignInAction } from './GoogleSignInAction';
+import { isSafeAvatarSrc, resizeImageFileToDataUrl } from '../../utils/avatarCache';
 
 interface MyAccountViewProps {
   session: AuthSessionState;
+  resolvedAvatarSrc?: string;
   onSignInGoogle: () => Promise<void>;
   onSignOut: () => void;
   onWipeLocalAndDisconnect: () => Promise<void>;
   onUpdateDisplayName: (name: string) => void;
+  onUpdateAvatar?: (avatarDataUrl: string) => void;
+  onResetAvatarToGoogle?: () => void;
   onRenameDevice: (deviceId: string, name: string) => void;
   onRemoveDevice: (deviceId: string) => void;
 }
@@ -44,15 +50,21 @@ function renderPlatformIcon(platform: DeviceRecord['platform']) {
  */
 export const MyAccountView: React.FC<MyAccountViewProps> = ({
   session,
+  resolvedAvatarSrc,
   onSignInGoogle,
   onSignOut,
   onWipeLocalAndDisconnect,
   onUpdateDisplayName,
+  onUpdateAvatar,
+  onResetAvatarToGoogle,
   onRenameDevice,
   onRemoveDevice,
 }) => {
   const [nameDraft, setNameDraft] = useState(session.user?.displayName ?? '');
   const [nameSaved, setNameSaved] = useState(false);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
 
   const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
   const [deviceDraft, setDeviceDraft] = useState('');
@@ -62,6 +74,24 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({
   React.useEffect(() => {
     setNameDraft(session.user?.displayName ?? '');
   }, [session.user?.displayName]);
+
+  const handleAvatarFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onUpdateAvatar) return;
+    setAvatarBusy(true);
+    setAvatarError(null);
+    try {
+      const dataUrl = await resizeImageFileToDataUrl(file, 256, 0.86);
+      onUpdateAvatar(dataUrl);
+    } catch (err) {
+      setAvatarError(
+        err instanceof Error ? err.message : 'No se pudo procesar la foto seleccionada.'
+      );
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
 
   // ESTADO 1: SIN SESIÓN
   if (!session.connected || !session.user) {
@@ -129,21 +159,61 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({
 
   // ESTADO 2: CON SESIÓN
   const initial = (session.user.displayName.trim()[0] || session.user.email[0] || 'L').toUpperCase();
+  const rawDisplayAvatar = resolvedAvatarSrc || session.user.avatarUrl;
+  const displayAvatar = isSafeAvatarSrc(rawDisplayAvatar) ? rawDisplayAvatar : undefined;
+
+  const commitName = () => {
+    if (!nameDraft.trim()) return;
+    onUpdateDisplayName(nameDraft);
+    setNameSaved(true);
+    window.setTimeout(() => setNameSaved(false), 1800);
+  };
 
   return (
     <div className="space-y-5 luma-view-enter">
       {/* Cabecera de cuenta conectada */}
       <section className="p-4 rounded-2xl border border-[var(--luma-border)] bg-[var(--luma-bg)] flex flex-col sm:flex-row sm:items-center gap-4">
-        <div className="w-16 h-16 rounded-full overflow-hidden border-2 border-[var(--luma-accent)] bg-[var(--luma-accent-soft)] flex items-center justify-center shrink-0">
-          {session.user.avatarUrl ? (
-            <img
-              src={session.user.avatarUrl}
-              alt={session.user.displayName}
-              className="w-full h-full object-cover"
-              referrerPolicy="no-referrer"
-            />
-          ) : (
-            <span className="text-xl font-bold text-[var(--luma-accent)]">{initial}</span>
+        <input
+          ref={avatarInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          onChange={handleAvatarFileChange}
+          className="hidden"
+        />
+
+        <div className="flex flex-col items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={avatarBusy || !onUpdateAvatar}
+            onClick={() => avatarInputRef.current?.click()}
+            title="Cambiar foto de perfil"
+            className="relative w-18 h-18 rounded-full overflow-hidden border-2 border-[var(--luma-accent)] bg-[var(--luma-accent-soft)] flex items-center justify-center group disabled:cursor-default"
+          >
+            {displayAvatar ? (
+              <img
+                src={displayAvatar}
+                alt={session.user.displayName}
+                className="w-full h-full object-cover"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <span className="text-xl font-bold text-[var(--luma-accent)]">{initial}</span>
+            )}
+            {onUpdateAvatar && (
+              <div className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                <Camera className="w-5 h-5" />
+              </div>
+            )}
+          </button>
+          {onUpdateAvatar && (
+            <button
+              type="button"
+              disabled={avatarBusy}
+              onClick={() => avatarInputRef.current?.click()}
+              className="text-[11px] font-semibold text-[var(--luma-accent)] hover:underline"
+            >
+              {avatarBusy ? 'Guardando...' : 'Cambiar foto'}
+            </button>
           )}
         </div>
 
@@ -165,17 +235,19 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({
               type="text"
               value={nameDraft}
               onChange={(e) => setNameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitName();
+                }
+              }}
               placeholder="Nombre visible"
               aria-label="Nombre visible"
               className="h-8 px-2.5 rounded-lg border border-[var(--luma-border)] bg-[var(--luma-surface)] text-xs font-medium outline-none focus:border-[var(--luma-accent)]"
             />
             <button
               type="button"
-              onClick={() => {
-                onUpdateDisplayName(nameDraft);
-                setNameSaved(true);
-                window.setTimeout(() => setNameSaved(false), 1800);
-              }}
+              onClick={commitName}
               className="h-8 px-3 rounded-lg bg-[var(--luma-accent)] text-[var(--luma-on-accent)] text-xs font-semibold inline-flex items-center gap-1"
             >
               {nameSaved ? (
@@ -187,7 +259,23 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({
                 <span>Guardar nombre</span>
               )}
             </button>
+            {session.user.hasCustomAvatar &&
+              session.user.googleAvatarUrl &&
+              onResetAvatarToGoogle && (
+                <button
+                  type="button"
+                  onClick={onResetAvatarToGoogle}
+                  className="h-8 px-2.5 rounded-lg border border-[var(--luma-border)] bg-[var(--luma-surface)] hover:bg-[var(--luma-surface-alt)] text-[11px] font-medium inline-flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Usar foto de Google</span>
+                </button>
+              )}
           </div>
+
+          {avatarError && (
+            <p className="text-[11px] text-red-600 dark:text-red-400">{avatarError}</p>
+          )}
         </div>
       </section>
 

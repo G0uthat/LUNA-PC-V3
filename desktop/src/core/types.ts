@@ -21,6 +21,9 @@ export interface CloudUser {
   name: string;
   displayName: string;
   avatarUrl?: string;
+  googleAvatarUrl?: string;
+  hasCustomAvatar?: boolean;
+  avatarUpdatedAt?: string;
   provider: StorageProvider;
 }
 

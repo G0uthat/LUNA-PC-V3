@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  FriendPeer,
   HighlightNote,
   LumaDocument,
   LumaNotebook,
@@ -83,15 +84,23 @@ import {
 } from './drive/googleDriveClient';
 import { LiveFpsMetrics, subscribeLiveFps } from './utils/frameEngine';
 import {
+  cacheCustomAvatarDataUrl,
+  clearAllCachedAvatars,
+  deleteCachedAvatar,
+  resolveAvatarWithCache,
+} from './utils/avatarCache';
+import {
   completeWelcomeWithSkip,
   connectAccountSession,
   disconnectAccountSession,
   MyAccountView,
   removeConnectedDevice,
   renameConnectedDevice,
+  resetAccountAvatarToGoogle,
   resetCoreLocalMetadata,
   SyncButtonStatus,
   SyncStatusButton,
+  updateAccountAvatar,
   updateAccountDisplayName,
   useAuthCore,
   WelcomeScreen,
@@ -215,6 +224,7 @@ export default function App() {
 
   const viewport = useViewportProfile(workspace.prefs.density);
   const authSession = useAuthCore();
+  const [selfAvatarSrc, setSelfAvatarSrc] = useState<string | undefined>(undefined);
 
   const showToast = useCallback(
     (message: string, tone: 'info' | 'success' | 'error' = 'info') => {
@@ -254,6 +264,78 @@ export default function App() {
     driveAuth.picture,
     authSession.connected,
     authSession.user?.email,
+  ]);
+
+  // Cache & resolve connected user's own avatar (works both online & offline)
+  useEffect(() => {
+    let cancelled = false;
+    if (!authSession.connected || !authSession.user) {
+      setSelfAvatarSrc(undefined);
+      return;
+    }
+
+    const user = authSession.user;
+    if (user.hasCustomAvatar && user.avatarUrl?.startsWith('data:image/')) {
+      setSelfAvatarSrc(user.avatarUrl);
+      void cacheCustomAvatarDataUrl(`self:${user.id}`, user.avatarUrl);
+      return;
+    }
+
+    if (user.googleAvatarUrl) {
+      void resolveAvatarWithCache({
+        cacheKey: `self:${user.id}`,
+        remoteUrl: user.googleAvatarUrl,
+        version: 1,
+        isOnline,
+      }).then((res) => {
+        if (!cancelled) {
+          setSelfAvatarSrc(res.src ?? user.googleAvatarUrl);
+        }
+      });
+    } else {
+      setSelfAvatarSrc(user.avatarUrl);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authSession.connected,
+    authSession.user?.id,
+    authSession.user?.avatarUrl,
+    authSession.user?.googleAvatarUrl,
+    authSession.user?.hasCustomAvatar,
+    isOnline,
+  ]);
+
+  // Keep workspace.profile (Sidebar, Amigos, etc.) synced with Google AuthSession user name & avatar
+  useEffect(() => {
+    if (!hydrated || !authSession.connected || !authSession.user) return;
+    const nextName = authSession.user.displayName || authSession.user.name;
+    const nextAvatar = selfAvatarSrc ?? authSession.user.avatarUrl;
+    setWorkspace((prev) => {
+      if (
+        prev.profile.username === nextName &&
+        prev.profile.avatarDataUrl === nextAvatar
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        profile: {
+          ...prev.profile,
+          username: nextName,
+          avatarDataUrl: nextAvatar,
+        },
+      };
+    });
+  }, [
+    hydrated,
+    authSession.connected,
+    authSession.user?.displayName,
+    authSession.user?.name,
+    authSession.user?.avatarUrl,
+    selfAvatarSrc,
   ]);
 
   // Live network connectivity tracker for SyncStatusButton
@@ -682,6 +764,7 @@ export default function App() {
   const handleWipeLocalAndDisconnect = useCallback(async () => {
     signOutGoogleDrive();
     await clearAllCachedDriveFiles();
+    await clearAllCachedAvatars();
     resetCoreLocalMetadata();
     setFilesBySource({});
     setActiveBrowseSourceId(null);
@@ -1581,6 +1664,21 @@ export default function App() {
   };
 
   const handleUpdateProfile = (patch: Partial<UserProfile>) => {
+    if (authSession.connected) {
+      if (typeof patch.username === 'string' && patch.username.trim()) {
+        updateAccountDisplayName(patch.username);
+      }
+      if ('avatarDataUrl' in patch) {
+        updateAccountAvatar(patch.avatarDataUrl);
+      }
+    } else if ('avatarDataUrl' in patch) {
+      if (patch.avatarDataUrl) {
+        void cacheCustomAvatarDataUrl('self:local', patch.avatarDataUrl);
+      } else {
+        void deleteCachedAvatar('self:local');
+      }
+    }
+
     setWorkspace((prev) => ({
       ...prev,
       profile: {
@@ -1593,9 +1691,10 @@ export default function App() {
     }));
   };
 
-  const handleAddFriend = (code: string, name: string) => {
+  const handleAddFriend = (code: string, name: string, avatarUrl?: string) => {
     const normalized = code.trim().toUpperCase();
     if (!normalized) return;
+    const cleanAvatarUrl = avatarUrl?.trim() || undefined;
     setWorkspace((prev) => {
       if (prev.friends.some((f) => f.peerCode.toUpperCase() === normalized)) {
         return prev;
@@ -1610,6 +1709,8 @@ export default function App() {
             peerCode: normalized,
             displayName: friendName,
             accentColor,
+            avatarUrl: cleanAvatarUrl,
+            avatarUpdatedAt: cleanAvatarUrl ? Date.now() : undefined,
             readingBookTitle: 'Sin lectura activa',
             readingProgressPct: 0,
             isOnline: true,
@@ -1627,6 +1728,19 @@ export default function App() {
         ],
       };
     });
+  };
+
+  const handleUpdateFriend = (peerCode: string, patch: Partial<FriendPeer>) => {
+    const normalized = peerCode.trim().toUpperCase();
+    if ('avatarUrl' in patch && !patch.avatarUrl) {
+      void deleteCachedAvatar(`friend:${normalized}`);
+    }
+    setWorkspace((prev) => ({
+      ...prev,
+      friends: prev.friends.map((f) =>
+        f.peerCode.toUpperCase() === normalized ? { ...f, ...patch } : f
+      ),
+    }));
   };
 
   const handleSendMessage = (friendCode: string, text: string) => {
@@ -2181,17 +2295,23 @@ export default function App() {
         profile={workspace.profile}
         friends={workspace.friends}
         currentBookTitle={activeDocument?.title ?? workspace.documents[0]?.title}
+        isCloudConnected={authSession.connected}
+        isOnline={isOnline}
         onClose={() => setAccountModalOpen(false)}
         onUpdateProfile={handleUpdateProfile}
         onAddFriend={handleAddFriend}
+        onUpdateFriend={handleUpdateFriend}
         onSendMessage={handleSendMessage}
         cloudAccountSection={
           <MyAccountView
             session={authSession}
+            resolvedAvatarSrc={selfAvatarSrc}
             onSignInGoogle={handleCoreSignInGoogle}
             onSignOut={handleSignOutDrive}
             onWipeLocalAndDisconnect={handleWipeLocalAndDisconnect}
             onUpdateDisplayName={updateAccountDisplayName}
+            onUpdateAvatar={(dataUrl) => updateAccountAvatar(dataUrl)}
+            onResetAvatarToGoogle={resetAccountAvatarToGoogle}
             onRenameDevice={renameConnectedDevice}
             onRemoveDevice={removeConnectedDevice}
           />

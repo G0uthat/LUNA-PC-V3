@@ -215,7 +215,12 @@ export const NotionSidebar: React.FC<NotionSidebarProps> = ({
           className="w-8 h-8 rounded-full overflow-hidden border border-[var(--luma-accent)] bg-[var(--luma-accent-soft)] text-[var(--luma-accent)] text-xs font-bold flex items-center justify-center mt-0.5"
         >
           {profile.avatarDataUrl ? (
-            <img src={profile.avatarDataUrl} alt={profile.username} className="w-full h-full object-cover" />
+            <img
+              src={profile.avatarDataUrl}
+              alt={profile.username}
+              className="w-full h-full object-cover"
+              referrerPolicy="no-referrer"
+            />
           ) : (
             userInitial
           )}
@@ -480,6 +485,7 @@ export const NotionSidebar: React.FC<NotionSidebarProps> = ({
                 src={profile.avatarDataUrl}
                 alt={profile.username}
                 className="w-full h-full object-cover"
+                referrerPolicy="no-referrer"
               />
             ) : (
               userInitial
