@@ -80,6 +80,7 @@ interface SettingsModalProps {
   onSyncDriveNow: () => Promise<void>;
   onOpenDriveFolderInWeb: () => void;
   onPickBooksFromDrive: () => Promise<void>;
+  onLinkExistingLumaFolder?: () => Promise<void>;
   onMigrateLegacySource: (id: string) => Promise<{ movedCount: number; failedCount: number }>;
   onKeepLegacySourceReadOnly: (id: string) => void;
   onDeleteDriveSource: (id: string) => void;
@@ -136,6 +137,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSyncDriveNow,
   onOpenDriveFolderInWeb,
   onPickBooksFromDrive,
+  onLinkExistingLumaFolder,
   onMigrateLegacySource,
   onKeepLegacySourceReadOnly,
   onDeleteDriveSource,
@@ -628,6 +630,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <Plus className="w-3.5 h-3.5" />
                         <span>Elegir libro de Drive</span>
                       </button>
+
+                      {onLinkExistingLumaFolder && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDriveErrorMsg(null);
+                            void onLinkExistingLumaFolder().catch((err) => {
+                              setDriveErrorMsg(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'No se pudo vincular la carpeta LUMA existente.'
+                              );
+                            });
+                          }}
+                          className="h-9 px-3.5 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] hover:bg-[var(--luma-surface-alt)] text-xs font-semibold inline-flex items-center gap-1.5"
+                          title="Selecciona tu carpeta LUMA si ya la habías creado antes manualmente en Drive"
+                        >
+                          <Folder className="w-3.5 h-3.5 text-[var(--luma-accent)]" />
+                          <span>Vincular LUMA existente</span>
+                        </button>
+                      )}
 
                       <button
                         type="button"

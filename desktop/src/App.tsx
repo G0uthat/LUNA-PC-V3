@@ -69,12 +69,14 @@ import {
   canAutoSyncNow,
   deleteDriveFile,
   downloadDriveFileResumable,
+  findDriveItem,
   getDriveAuthState,
   getDriveFileMetadata,
   listDriveFolderPage,
   listDriveFolderRecursive,
   moveDriveFile,
   pickDriveBookFilesWithGooglePicker,
+  pickDriveFolderWithGooglePicker,
   renameDriveFile,
   ResumableDownloadController,
   signInWithGoogleDrive,
@@ -742,7 +744,7 @@ export default function App() {
   );
 
   const provisionAndSyncLumaDrive = useCallback(
-    async (explicitEmail?: string): Promise<LumaDriveWorkspaceIds | null> => {
+    async (explicitEmail?: string, explicitRootFolderId?: string): Promise<LumaDriveWorkspaceIds | null> => {
       if (!driveAuthRef.current.connected && !explicitEmail) return null;
       const email = explicitEmail || driveAuthRef.current.email || 'usuario@google.com';
       const currentWs = workspaceRef.current;
@@ -753,6 +755,7 @@ export default function App() {
         documents: currentWs.documents,
         prefs: currentWs.prefs,
         displayName: currentWs.profile.username,
+        explicitRootFolderId,
       });
 
       setLumaWorkspaceIds(ids);
@@ -867,6 +870,22 @@ export default function App() {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
   }, []);
+
+  const handleLinkExistingLumaFolder = useCallback(async () => {
+    if (!driveAuthRef.current.connected) {
+      showToast('Inicia sesión con Google primero para vincular tu carpeta LUMA.', 'info');
+      return;
+    }
+    const picked = await pickDriveFolderWithGooglePicker();
+    if (!picked) return;
+    setIsSyncing(true);
+    try {
+      await provisionAndSyncLumaDrive(undefined, picked.id);
+      showToast(`Carpeta «${picked.name}» vinculada sin reemplazar tus archivos.`, 'success');
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [provisionAndSyncLumaDrive, showToast]);
 
   const handlePickBooksFromDrive = useCallback(async () => {
     if (!driveAuthRef.current.connected) {
@@ -1319,9 +1338,52 @@ export default function App() {
       }
 
       try {
+        let resolvedExistingDriveId = nb.driveFileId;
+        const notebookFileName = sanitizeDriveFileName(nb.title, '.luma.json');
+
+        // Never overwrite an already-created notebook in LUMA/Cuadernos blindly
+        if (!resolvedExistingDriveId && !forceOverwrite) {
+          const existingRemote = await findDriveItem({
+            parentId: targetSource.folderId,
+            name: notebookFileName,
+          });
+          if (existingRemote) {
+            setWorkspace((prev) => ({
+              ...prev,
+              notebooks: prev.notebooks.map((n) =>
+                n.id === nb.id
+                  ? {
+                      ...n,
+                      driveFileId: existingRemote.id,
+                      driveSourceId: targetSource.id,
+                      driveModifiedTime: existingRemote.modifiedTime,
+                      syncState: 'conflict',
+                    }
+                  : n
+              ),
+            }));
+            setActiveConflict({
+              id: `conf_${nb.id}`,
+              kind: 'notebook',
+              localId: nb.id,
+              driveFileId: existingRemote.id,
+              title: nb.title,
+              localUpdatedAt: nb.updatedAt,
+              driveModifiedTime: existingRemote.modifiedTime ?? new Date().toISOString(),
+              sourceId: targetSource.id,
+              folderId: targetSource.folderId,
+            });
+            showToast(
+              `«${notebookFileName}» ya existe en ${targetSource.name}. Elige qué versión conservar.`,
+              'info'
+            );
+            return;
+          }
+        }
+
         // Conflict detection before overwriting an existing Drive file
-        if (nb.driveFileId && !forceOverwrite) {
-          const remoteMeta = await getDriveFileMetadata(nb.driveFileId);
+        if (resolvedExistingDriveId && !forceOverwrite) {
+          const remoteMeta = await getDriveFileMetadata(resolvedExistingDriveId);
           if (
             remoteMeta &&
             nb.driveModifiedTime &&
@@ -1339,7 +1401,7 @@ export default function App() {
               id: `conf_${nb.id}`,
               kind: 'notebook',
               localId: nb.id,
-              driveFileId: nb.driveFileId,
+              driveFileId: resolvedExistingDriveId,
               title: nb.title,
               localUpdatedAt: nb.updatedAt,
               driveModifiedTime: remoteMeta.modifiedTime,
@@ -1370,10 +1432,10 @@ export default function App() {
 
         const uploaded = await uploadFileResumable({
           parentFolderId: targetSource.folderId,
-          fileName: sanitizeDriveFileName(nb.title, '.luma.json'),
+          fileName: notebookFileName,
           mimeType: 'application/json',
           content: bundle,
-          existingFileId: nb.driveFileId,
+          existingFileId: resolvedExistingDriveId,
         });
 
         const updatedNb: LumaNotebook = {
@@ -1442,6 +1504,37 @@ export default function App() {
       }
 
       try {
+        // If this book file already exists in LUMA/Libros, reuse & link it instead of replacing/duplicating!
+        if (!doc.driveFileId) {
+          const existingBook = await findDriveItem({
+            parentId: targetSource.folderId,
+            name: fileName,
+          });
+          if (existingBook) {
+            setWorkspace((prev) => ({
+              ...prev,
+              documents: prev.documents.map((d) =>
+                d.id === doc.id
+                  ? {
+                      ...d,
+                      driveFileId: existingBook.id,
+                      driveSourceId: targetSource.id,
+                      driveModifiedTime: existingBook.modifiedTime ?? d.driveModifiedTime,
+                      driveMimeType: mimeType,
+                      syncState: 'synced',
+                    }
+                  : d
+              ),
+            }));
+            showToast(
+              `«${fileName}» ya existía en ${targetSource.name} y se vinculó sin reemplazarlo.`,
+              'info'
+            );
+            void refreshSource(targetSource.id);
+            return;
+          }
+        }
+
         setWorkspace((prev) => ({
           ...prev,
           documents: prev.documents.map((d) =>
@@ -1543,7 +1636,7 @@ export default function App() {
     } finally {
       setIsSyncing(false);
     }
-  }, [flushSyncQueue, navigatePrimary, refreshAllSources, showToast]);
+  }, [flushSyncQueue, refreshAllSources, showToast]);
 
   const handleResolveConflict = useCallback(
     async (choice: 'keep_local' | 'keep_drive' | 'keep_both') => {
@@ -2422,6 +2515,7 @@ export default function App() {
         onSyncDriveNow={handleSyncNow}
         onOpenDriveFolderInWeb={handleOpenDriveInWeb}
         onPickBooksFromDrive={handlePickBooksFromDrive}
+        onLinkExistingLumaFolder={handleLinkExistingLumaFolder}
         onMigrateLegacySource={handleMigrateLegacySource}
         onKeepLegacySourceReadOnly={handleKeepLegacySourceReadOnly}
         onDeleteDriveSource={handleDeleteDriveSource}

@@ -168,32 +168,47 @@ export async function ensureLumaDriveWorkspace(params: {
   documents: LumaDocument[];
   prefs: WorkspacePreferences;
   displayName?: string;
+  explicitRootFolderId?: string;
 }): Promise<LumaDriveWorkspaceIds> {
   const normalizedEmail = params.accountEmail.trim().toLowerCase();
   const cached = loadLumaDriveWorkspaceIds();
   const sameAccount =
     cached && cached.accountEmail.trim().toLowerCase() === normalizedEmail;
 
-  // 1. Verify cached root folder or search/create LUMA/
+  // 1. Verify explicit or cached root folder or search/create LUMA/
   let rootFolderId: string | undefined;
   let rootWebViewLink: string | undefined;
 
-  if (sameAccount && cached.rootFolderId) {
+  if (params.explicitRootFolderId) {
+    const meta = await getDriveFileMetadata(params.explicitRootFolderId);
+    if (meta && meta.mimeType === FOLDER_MIME) {
+      rootFolderId = meta.id;
+      rootWebViewLink = meta.webViewLink;
+    }
+  }
+
+  if (!rootFolderId && sameAccount && cached.rootFolderId) {
     const meta = await getDriveFileMetadata(cached.rootFolderId);
-    if (meta) {
+    if (meta && meta.mimeType === FOLDER_MIME) {
       rootFolderId = meta.id;
       rootWebViewLink = meta.webViewLink ?? cached.rootWebViewLink;
     }
   }
 
   if (!rootFolderId) {
-    const foundRoot = await findDriveItem({
-      parentId: 'root',
-      name: 'LUMA',
-      alternateNames: ['Luma'],
-      mimeType: FOLDER_MIME,
-      appPropertyRole: 'root',
-    });
+    const foundRoot =
+      (await findDriveItem({
+        parentId: 'root',
+        name: 'LUMA',
+        alternateNames: ['Luma', 'luma'],
+        mimeType: FOLDER_MIME,
+        appPropertyRole: 'root',
+      })) ??
+      (await findDriveItem({
+        name: 'LUMA',
+        mimeType: FOLDER_MIME,
+        appPropertyRole: 'root',
+      }));
     if (foundRoot) {
       rootFolderId = foundRoot.id;
       rootWebViewLink = foundRoot.webViewLink;
@@ -208,12 +223,12 @@ export async function ensureLumaDriveWorkspace(params: {
     }
   }
 
-  // 2. Verify/find/create LUMA/Libros/
+  // 2. Verify/find/create LUMA/Libros/ (reuse if already exists, never replace)
   let librosFolderId: string | undefined;
   let librosWebViewLink: string | undefined;
-  if (sameAccount && cached.librosFolderId) {
+  if (!params.explicitRootFolderId && sameAccount && cached.librosFolderId) {
     const meta = await getDriveFileMetadata(cached.librosFolderId);
-    if (meta) {
+    if (meta && meta.mimeType === FOLDER_MIME && (!meta.parents || meta.parents.includes(rootFolderId))) {
       librosFolderId = meta.id;
       librosWebViewLink = meta.webViewLink ?? cached.librosWebViewLink;
     }
@@ -222,6 +237,7 @@ export async function ensureLumaDriveWorkspace(params: {
     const foundBooks = await findDriveItem({
       parentId: rootFolderId,
       name: 'Libros',
+      alternateNames: ['libros', 'LIBROS'],
       mimeType: FOLDER_MIME,
       appPropertyRole: 'books',
     });
@@ -239,12 +255,12 @@ export async function ensureLumaDriveWorkspace(params: {
     }
   }
 
-  // 3. Verify/find/create LUMA/Cuadernos/
+  // 3. Verify/find/create LUMA/Cuadernos/ (reuse if already exists, never replace)
   let cuadernosFolderId: string | undefined;
   let cuadernosWebViewLink: string | undefined;
-  if (sameAccount && cached.cuadernosFolderId) {
+  if (!params.explicitRootFolderId && sameAccount && cached.cuadernosFolderId) {
     const meta = await getDriveFileMetadata(cached.cuadernosFolderId);
-    if (meta) {
+    if (meta && meta.mimeType === FOLDER_MIME && (!meta.parents || meta.parents.includes(rootFolderId))) {
       cuadernosFolderId = meta.id;
       cuadernosWebViewLink = meta.webViewLink ?? cached.cuadernosWebViewLink;
     }
@@ -253,6 +269,7 @@ export async function ensureLumaDriveWorkspace(params: {
     const foundNotebooks = await findDriveItem({
       parentId: rootFolderId,
       name: 'Cuadernos',
+      alternateNames: ['cuadernos', 'CUADERNOS'],
       mimeType: FOLDER_MIME,
       appPropertyRole: 'notebooks',
     });
@@ -270,12 +287,12 @@ export async function ensureLumaDriveWorkspace(params: {
     }
   }
 
-  // 4. Verify/find/create LUMA/series.json
+  // 4. Verify/find/create LUMA/series.json (reuse if already exists, never replace)
   let seriesFileId: string | undefined;
   let seriesWebViewLink: string | undefined;
-  if (sameAccount && cached.seriesFileId) {
+  if (!params.explicitRootFolderId && sameAccount && cached.seriesFileId) {
     const meta = await getDriveFileMetadata(cached.seriesFileId);
-    if (meta) {
+    if (meta && (!meta.parents || meta.parents.includes(rootFolderId))) {
       seriesFileId = meta.id;
       seriesWebViewLink = meta.webViewLink ?? cached.seriesWebViewLink;
     }
@@ -307,12 +324,12 @@ export async function ensureLumaDriveWorkspace(params: {
     }
   }
 
-  // 5. Verify/find/create LUMA/config.json
+  // 5. Verify/find/create LUMA/config.json (reuse if already exists, never replace)
   let configFileId: string | undefined;
   let configWebViewLink: string | undefined;
-  if (sameAccount && cached.configFileId) {
+  if (!params.explicitRootFolderId && sameAccount && cached.configFileId) {
     const meta = await getDriveFileMetadata(cached.configFileId);
-    if (meta) {
+    if (meta && (!meta.parents || meta.parents.includes(rootFolderId))) {
       configFileId = meta.id;
       configWebViewLink = meta.webViewLink ?? cached.configWebViewLink;
     }
@@ -374,13 +391,14 @@ export async function syncSeriesJsonWithDrive(params: {
   mergedPlaylists: SagaPlaylist[];
   progressPatches: Map<string, { progressPercent: number; currentUnit: number; lastOpenedAt: number }>;
 }> {
-  const remote = await downloadDriveFileJson<LumaSeriesJsonDocument>(params.ids.seriesFileId);
+  const res = await downloadDriveFileJson<LumaSeriesJsonDocument>(params.ids.seriesFileId);
   const progressPatches = new Map<
     string,
     { progressPercent: number; currentUnit: number; lastOpenedAt: number }
   >();
 
-  if (!remote || !Array.isArray(remote.series)) {
+  // Only initialize if the file in Drive is literally empty (0 bytes); never overwrite existing non-empty files!
+  if (res.status === 'empty') {
     const payload = buildInitialSeriesPayload(params.localPlaylists, params.localDocuments);
     await uploadFileResumable({
       parentFolderId: params.ids.rootFolderId,
@@ -392,31 +410,75 @@ export async function syncSeriesJsonWithDrive(params: {
     return { mergedPlaylists: params.localPlaylists, progressPatches };
   }
 
-  // Merge book progress by newest lastOpenedAt
+  if (res.status !== 'ok' || !res.data || !Array.isArray(res.data.series)) {
+    // Existing non-empty file has custom/unknown JSON: preserve it untouched.
+    return { mergedPlaylists: params.localPlaylists, progressPatches };
+  }
+
+  const remote = res.data;
   const remoteProgressList = Array.isArray(remote.bookProgress) ? remote.bookProgress : [];
+  let shouldUpload = false;
+
+  // 1. Merge bookProgress non-destructively (keep ALL remote entries + newer local progress)
+  type BookProgressEntry = LumaSeriesJsonDocument['bookProgress'][number];
+  const mergedProgressMap = new Map<string, BookProgressEntry>();
+  const findProgressKey = (entry: { documentId: string; driveFileId?: string; title: string }) =>
+    entry.driveFileId
+      ? `drive:${entry.driveFileId}`
+      : `doc:${entry.documentId || entry.title.trim().toLowerCase()}`;
+
+  for (const rp of remoteProgressList) {
+    mergedProgressMap.set(findProgressKey(rp), rp);
+  }
+
   for (const doc of params.localDocuments) {
-    const match = remoteProgressList.find(
+    const remoteMatch = remoteProgressList.find(
       (rp) =>
         (doc.driveFileId && rp.driveFileId === doc.driveFileId) ||
         rp.documentId === doc.id ||
         rp.title.trim().toLowerCase() === doc.title.trim().toLowerCase()
     );
-    if (match && match.lastOpenedAt > doc.lastOpenedAt + 1500) {
+    if (!remoteMatch) {
+      mergedProgressMap.set(
+        findProgressKey({ documentId: doc.id, driveFileId: doc.driveFileId, title: doc.title }),
+        {
+          documentId: doc.id,
+          driveFileId: doc.driveFileId,
+          title: doc.title,
+          progressPercent: doc.progressPercent,
+          currentUnit: doc.currentUnit,
+          lastOpenedAt: doc.lastOpenedAt,
+        }
+      );
+      shouldUpload = true;
+    } else if (remoteMatch.lastOpenedAt > doc.lastOpenedAt + 1500) {
       progressPatches.set(doc.id, {
-        progressPercent: match.progressPercent,
-        currentUnit: match.currentUnit,
-        lastOpenedAt: match.lastOpenedAt,
+        progressPercent: remoteMatch.progressPercent,
+        currentUnit: remoteMatch.currentUnit,
+        lastOpenedAt: remoteMatch.lastOpenedAt,
       });
+    } else if (doc.lastOpenedAt > remoteMatch.lastOpenedAt + 1500) {
+      mergedProgressMap.set(findProgressKey(remoteMatch), {
+        documentId: remoteMatch.documentId || doc.id,
+        driveFileId: doc.driveFileId ?? remoteMatch.driveFileId,
+        title: doc.title || remoteMatch.title,
+        progressPercent: doc.progressPercent,
+        currentUnit: doc.currentUnit,
+        lastOpenedAt: doc.lastOpenedAt,
+      });
+      shouldUpload = true;
     }
   }
 
-  // Merge series union by ID
+  // 2. Merge series non-destructively (keep ALL remote series items even for books not downloaded locally)
   const playlistMap = new Map<string, SagaPlaylist>();
+  const remoteSeriesById = new Map<string, LumaSeriesJsonEntry>();
   for (const localPl of params.localPlaylists) {
     playlistMap.set(localPl.id, localPl);
   }
 
   for (const remotePl of remote.series) {
+    remoteSeriesById.set(remotePl.id, remotePl);
     const sortedItems = [...(remotePl.items ?? [])].sort((a, b) => a.order - b.order);
     const resolvedDocIds: string[] = [];
     for (const item of sortedItems) {
@@ -441,6 +503,9 @@ export async function syncSeriesJsonWithDrive(params: {
       });
     } else {
       const unionDocIds = Array.from(new Set([...existing.documentIds, ...resolvedDocIds]));
+      if (unionDocIds.length !== resolvedDocIds.length || existing.documentIds.some((id) => !resolvedDocIds.includes(id))) {
+        shouldUpload = true;
+      }
       playlistMap.set(remotePl.id, {
         ...existing,
         documentIds: unionDocIds,
@@ -448,13 +513,59 @@ export async function syncSeriesJsonWithDrive(params: {
     }
   }
 
+  // Detect purely local playlists not yet on Drive
+  for (const localPl of params.localPlaylists) {
+    if (!remoteSeriesById.has(localPl.id)) {
+      shouldUpload = true;
+    }
+  }
+
   const mergedPlaylists = Array.from(playlistMap.values());
+  if (!shouldUpload) {
+    return { mergedPlaylists, progressPatches };
+  }
+
   const nextDocs = params.localDocuments.map((d) => {
     const patch = progressPatches.get(d.id);
     return patch ? { ...d, ...patch } : d;
   });
+  const docById = new Map(nextDocs.map((d) => [d.id, d]));
 
-  const nextPayload = buildInitialSeriesPayload(mergedPlaylists, nextDocs);
+  const nextSeries: LumaSeriesJsonEntry[] = mergedPlaylists.map((pl) => {
+    const remoteEntry = remoteSeriesById.get(pl.id);
+    const remoteItemByDocId = new Map(
+      (remoteEntry?.items ?? []).map((it) => [it.documentId, it])
+    );
+    return {
+      id: pl.id,
+      name: pl.name,
+      description: pl.description,
+      accentColor: pl.accentColor,
+      createdAt: pl.createdAt,
+      updatedAt: Date.now(),
+      items: pl.documentIds.map((docId, idx) => {
+        const doc = docById.get(docId);
+        const prevItem = remoteItemByDocId.get(docId);
+        return {
+          documentId: docId,
+          driveFileId: doc?.driveFileId ?? prevItem?.driveFileId,
+          title: doc?.title ?? prevItem?.title ?? docId,
+          order: idx,
+          progressPercent: doc?.progressPercent ?? prevItem?.progressPercent ?? 0,
+          currentUnit: doc?.currentUnit ?? prevItem?.currentUnit ?? 0,
+          lastOpenedAt: doc?.lastOpenedAt ?? prevItem?.lastOpenedAt ?? 0,
+        };
+      }),
+    };
+  });
+
+  const nextPayload: LumaSeriesJsonDocument = {
+    schemaVersion: 1,
+    updatedAt: new Date().toISOString(),
+    series: nextSeries,
+    bookProgress: Array.from(mergedProgressMap.values()),
+  };
+
   await uploadFileResumable({
     parentFolderId: params.ids.rootFolderId,
     fileName: 'series.json',
@@ -467,17 +578,18 @@ export async function syncSeriesJsonWithDrive(params: {
 }
 
 /**
- * Sincroniza `config.json` con Drive resolviendo por timestamp (`prefsUpdatedAt`).
+ * Sincroniza `config.json` con Drive sin sobrescribir archivos ya existentes salvo cambios locales explícitos más recientes.
  */
 export async function syncConfigJsonWithDrive(params: {
   ids: LumaDriveWorkspaceIds;
   localPrefs: WorkspacePreferences;
   displayName?: string;
 }): Promise<{ remotePrefsPatch: Partial<WorkspacePreferences> | null }> {
-  const remote = await downloadDriveFileJson<LumaConfigJsonDocument>(params.ids.configFileId);
+  const res = await downloadDriveFileJson<LumaConfigJsonDocument>(params.ids.configFileId);
   const localTs = getLocalPrefsUpdatedAt();
 
-  if (!remote || typeof remote.prefs !== 'object') {
+  // Only write if the existing file is literally 0 bytes empty
+  if (res.status === 'empty') {
     const payload = buildInitialConfigPayload(params.localPrefs, params.displayName);
     await uploadFileResumable({
       parentFolderId: params.ids.rootFolderId,
@@ -489,9 +601,15 @@ export async function syncConfigJsonWithDrive(params: {
     return { remotePrefsPatch: null };
   }
 
+  if (res.status !== 'ok' || !res.data || typeof res.data.prefs !== 'object') {
+    // Non-empty unrecognized JSON: never overwrite existing file!
+    return { remotePrefsPatch: null };
+  }
+
+  const remote = res.data;
   const remoteTs = Number(remote.prefsUpdatedAt ?? 0) || Date.parse(remote.updatedAt || '') || 0;
-  if (remoteTs > localTs + 2000) {
-    markLocalPrefsUpdated(remoteTs);
+  if (localTs === 0 || remoteTs > localTs + 2000) {
+    markLocalPrefsUpdated(remoteTs || Date.now());
     return { remotePrefsPatch: remote.prefs };
   }
 
