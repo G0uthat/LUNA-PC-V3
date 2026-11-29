@@ -14,7 +14,7 @@
     "build:web": "vite build",
     "build": "npm run typecheck && npm run build:web",
     "build:electron": "vite build --mode electron",
-    "dist:win": "npm run build:electron && electron-builder --win nsis portable --x64 --publish never",
+    "dist:win": "vite build --mode electron && electron-builder --win --x64 --publish never",
     "dev:electron": "electron ."
   },
   "dependencies": {
@@ -58,12 +58,6 @@
           "arch": [
             "x64"
           ]
-        },
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
         }
       ],
       "icon": "build-resources/icon.png"
@@ -72,6 +66,7 @@
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
+      "include": "build/installer.nsh",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Luma",
@@ -93,9 +88,6 @@
       ],
       "artifactName": "Luma-${version}-linux.${ext}",
       "icon": "build-resources/icon.png"
-    },
-    "portable": {
-      "artifactName": "Luma-Portable-${version}.${ext}"
     }
   }
 }

@@ -18,6 +18,23 @@ export interface DriveAuthState {
   scopeMode: DriveScopeMode;
 }
 
+export type LumaDriveRole = 'root' | 'books' | 'notebooks' | 'series' | 'config';
+
+export interface LumaDriveWorkspaceIds {
+  accountEmail: string;
+  rootFolderId: string;
+  rootWebViewLink?: string;
+  librosFolderId: string;
+  librosWebViewLink?: string;
+  cuadernosFolderId: string;
+  cuadernosWebViewLink?: string;
+  seriesFileId: string;
+  seriesWebViewLink?: string;
+  configFileId: string;
+  configWebViewLink?: string;
+  lastSyncedAt?: number;
+}
+
 export interface DriveSource {
   id: string;
   name: string;
@@ -27,6 +44,10 @@ export interface DriveSource {
   active: boolean;
   isDefault: boolean;
   includeSubfolders: boolean;
+  /** Managed LUMA subfolder role when provisioned automatically */
+  managedRole?: 'libros' | 'cuadernos';
+  /** Legacy manually-added folder preserved as additional read-only source */
+  isLegacyReadOnly?: boolean;
   lastSyncedAt?: number;
   fileCount?: number;
   errorMessage?: string;

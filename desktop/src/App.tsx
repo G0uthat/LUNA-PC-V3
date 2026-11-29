@@ -47,17 +47,20 @@ import {
   DriveAuthState,
   DriveFileItem,
   DriveSource,
+  LumaDriveWorkspaceIds,
   StorageQuotaInfo,
   SyncConflict,
   SyncQueueJob,
 } from './drive/driveTypes';
 import {
   clearAllCachedDriveFiles,
+  clearLumaDriveWorkspaceIds,
   deleteCachedDriveFile,
   enqueueSyncJob,
   estimateStorageQuota,
   getCachedDriveFile,
   loadDriveSources,
+  loadLumaDriveWorkspaceIds,
   loadSyncQueue,
   removeSyncJob,
   saveDriveSources,
@@ -66,13 +69,12 @@ import {
   canAutoSyncNow,
   deleteDriveFile,
   downloadDriveFileResumable,
-  extractDriveFolderId,
   getDriveAuthState,
   getDriveFileMetadata,
   listDriveFolderPage,
   listDriveFolderRecursive,
   moveDriveFile,
-  pickDriveFolderWithGooglePicker,
+  pickDriveBookFilesWithGooglePicker,
   renameDriveFile,
   ResumableDownloadController,
   signInWithGoogleDrive,
@@ -80,8 +82,17 @@ import {
   subscribeDriveAuth,
   translateDriveError,
   uploadFileResumable,
-  validateDriveFolder,
 } from './drive/googleDriveClient';
+import {
+  ensureLumaDriveWorkspace,
+  LUMA_CUADERNOS_SOURCE_ID,
+  LUMA_LIBROS_SOURCE_ID,
+  markLocalPrefsUpdated,
+  mergeManagedAndLegacyDriveSources,
+  migrateLegacySourceToLuma,
+  syncConfigJsonWithDrive,
+  syncSeriesJsonWithDrive,
+} from './drive/lumaDriveWorkspace';
 import { LiveFpsMetrics, subscribeLiveFps } from './utils/frameEngine';
 import {
   cacheCustomAvatarDataUrl,
@@ -188,6 +199,9 @@ export default function App() {
   // Google Drive v3 & Sync Engine state
   const [driveAuth, setDriveAuth] = useState<DriveAuthState>(() => getDriveAuthState());
   const [driveSources, setDriveSources] = useState<DriveSource[]>(() => loadDriveSources());
+  const [lumaWorkspaceIds, setLumaWorkspaceIds] = useState<LumaDriveWorkspaceIds | null>(() =>
+    loadLumaDriveWorkspaceIds()
+  );
   const [filesBySource, setFilesBySource] = useState<Record<string, DriveFileItem[]>>({});
   const [loadingSourceId, setLoadingSourceId] = useState<string | null>(null);
   const [activeBrowseSourceId, setActiveBrowseSourceId] = useState<string | null>(null);
@@ -221,6 +235,8 @@ export default function App() {
   driveSourcesRef.current = driveSources;
   const driveAuthRef = useRef(driveAuth);
   driveAuthRef.current = driveAuth;
+  const lumaWorkspaceIdsRef = useRef(lumaWorkspaceIds);
+  lumaWorkspaceIdsRef.current = lumaWorkspaceIds;
 
   const viewport = useViewportProfile(workspace.prefs.density);
   const authSession = useAuthCore();
@@ -538,6 +554,7 @@ export default function App() {
   );
 
   const updatePrefs = useCallback((patch: Partial<WorkspacePreferences>) => {
+    markLocalPrefsUpdated();
     setWorkspace((prev) => ({ ...prev, prefs: { ...prev.prefs, ...patch } }));
   }, []);
 
@@ -724,29 +741,91 @@ export default function App() {
     [showToast]
   );
 
-  const refreshAllSources = useCallback(async () => {
-    if (!driveAuthRef.current.connected) return;
-    const active = driveSourcesRef.current.filter((s) => s.active);
-    if (active.length === 0) return;
-    setIsSyncing(true);
-    try {
-      for (const src of active) {
+  const provisionAndSyncLumaDrive = useCallback(
+    async (explicitEmail?: string): Promise<LumaDriveWorkspaceIds | null> => {
+      if (!driveAuthRef.current.connected && !explicitEmail) return null;
+      const email = explicitEmail || driveAuthRef.current.email || 'usuario@google.com';
+      const currentWs = workspaceRef.current;
+
+      const ids = await ensureLumaDriveWorkspace({
+        accountEmail: email,
+        playlists: currentWs.playlists,
+        documents: currentWs.documents,
+        prefs: currentWs.prefs,
+        displayName: currentWs.profile.username,
+      });
+
+      setLumaWorkspaceIds(ids);
+      lumaWorkspaceIdsRef.current = ids;
+
+      const mergedSources = mergeManagedAndLegacyDriveSources(driveSourcesRef.current, ids);
+      driveSourcesRef.current = mergedSources;
+      setDriveSources(mergedSources);
+
+      // Sync config.json & series.json cleanly without overwriting newer changes
+      try {
+        const [{ remotePrefsPatch }, { mergedPlaylists, progressPatches }] = await Promise.all([
+          syncConfigJsonWithDrive({
+            ids,
+            localPrefs: currentWs.prefs,
+            displayName: currentWs.profile.username,
+          }),
+          syncSeriesJsonWithDrive({
+            ids,
+            localPlaylists: currentWs.playlists,
+            localDocuments: currentWs.documents,
+          }),
+        ]);
+
+        if (remotePrefsPatch || progressPatches.size > 0 || mergedPlaylists.length !== currentWs.playlists.length) {
+          setWorkspace((prev) => ({
+            ...prev,
+            prefs: remotePrefsPatch ? { ...prev.prefs, ...remotePrefsPatch } : prev.prefs,
+            playlists: mergedPlaylists,
+            documents:
+              progressPatches.size > 0
+                ? prev.documents.map((d) => {
+                    const p = progressPatches.get(d.id);
+                    return p ? { ...d, ...p } : d;
+                  })
+                : prev.documents,
+          }));
+        }
+      } catch {
+        // Non-fatal if metadata JSON sync temporarily fails; folder browsing still works
+      }
+
+      // Refresh Libros, Cuadernos & active legacy sources
+      for (const src of mergedSources.filter((s) => s.active)) {
         await refreshSource(src.id);
       }
+
+      return ids;
+    },
+    [refreshSource]
+  );
+
+  const refreshAllSources = useCallback(async () => {
+    if (!driveAuthRef.current.connected) return;
+    setIsSyncing(true);
+    try {
+      await provisionAndSyncLumaDrive();
     } finally {
       setIsSyncing(false);
     }
-  }, [refreshSource]);
+  }, [provisionAndSyncLumaDrive]);
 
   const handleSignInDrive = useCallback(async () => {
     const auth = await signInWithGoogleDrive();
     setDriveAuth(auth);
-    showToast(`Conectado a Google Drive (${auth.email || 'cuenta activa'}).`, 'success');
-    // Immediately fetch active Drive folders
-    window.setTimeout(() => {
-      void refreshAllSources();
-    }, 150);
-  }, [refreshAllSources, showToast]);
+    driveAuthRef.current = auth;
+    try {
+      await provisionAndSyncLumaDrive(auth.email);
+      showToast(`LUMA en tu Drive listo (${auth.email || 'cuenta activa'}).`, 'success');
+    } catch (err) {
+      showToast(translateDriveError(err), 'error');
+    }
+  }, [provisionAndSyncLumaDrive, showToast]);
 
   const handleSignOutDrive = useCallback(() => {
     signOutGoogleDrive();
@@ -765,6 +844,8 @@ export default function App() {
     signOutGoogleDrive();
     await clearAllCachedDriveFiles();
     await clearAllCachedAvatars();
+    clearLumaDriveWorkspaceIds();
+    setLumaWorkspaceIds(null);
     resetCoreLocalMetadata();
     setFilesBySource({});
     setActiveBrowseSourceId(null);
@@ -773,90 +854,142 @@ export default function App() {
     showToast('Cuenta desconectada y caché local borrada. Tus archivos en Drive están intactos.', 'info');
   }, [refreshStorageQuota, showToast]);
 
-  const handleAddDriveSourceByLink = useCallback(
-    async (linkOrId: string, customName: string, color: string) => {
-      const folderId = extractDriveFolderId(linkOrId);
-      if (!folderId) {
-        throw new Error(
-          'No reconocimos un ID de carpeta válido. Pega el enlace completo de tu carpeta de Google Drive.'
-        );
-      }
-      if (driveSourcesRef.current.some((s) => s.folderId === folderId)) {
-        throw new Error('Esta carpeta de Google Drive ya está agregada en tus fuentes.');
-      }
-
-      let resolvedName = customName.trim();
-      if (driveAuthRef.current.connected) {
-        const meta = await validateDriveFolder(folderId);
-        if (!resolvedName) resolvedName = meta.name;
-      } else if (!resolvedName) {
-        resolvedName = `Carpeta Drive (${folderId.slice(0, 6)}…)`;
-      }
-
-      const newSource: DriveSource = {
-        id: `src_${Date.now().toString(36)}`,
-        name: resolvedName,
-        folderId,
-        folderUrl: linkOrId.trim().startsWith('http')
-          ? linkOrId.trim()
-          : `https://drive.google.com/drive/folders/${folderId}`,
-        color,
-        active: true,
-        isDefault: driveSourcesRef.current.length === 0,
-        includeSubfolders: true,
-      };
-
-      setDriveSources((prev) => [...prev, newSource]);
-      showToast(`Fuente «${resolvedName}» agregada.`, 'success');
-
-      if (driveAuthRef.current.connected) {
-        window.setTimeout(() => {
-          void refreshSource(newSource.id);
-        }, 120);
-      }
-    },
-    [refreshSource, showToast]
-  );
-
-  const handlePickDriveFolder = useCallback(async () => {
-    try {
-      const picked = await pickDriveFolderWithGooglePicker();
-      if (!picked) return;
-      await handleAddDriveSourceByLink(
-        `https://drive.google.com/drive/folders/${picked.id}`,
-        picked.name,
-        '#2B64F5'
-      );
-    } catch (err) {
-      showToast(translateDriveError(err), 'error');
+  const handleOpenDriveInWeb = useCallback(() => {
+    const ids = lumaWorkspaceIdsRef.current;
+    if (!ids?.rootFolderId) return;
+    const url =
+      ids.rootWebViewLink && /^https:\/\//i.test(ids.rootWebViewLink)
+        ? ids.rootWebViewLink
+        : `https://drive.google.com/drive/folders/${encodeURIComponent(ids.rootFolderId)}`;
+    if (window.lumaDesktop?.openExternal) {
+      void window.lumaDesktop.openExternal(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
-  }, [handleAddDriveSourceByLink, showToast]);
-
-  const handleToggleDriveSourceActive = useCallback((sourceId: string) => {
-    setDriveSources((prev) =>
-      prev.map((s) => (s.id === sourceId ? { ...s, active: !s.active } : s))
-    );
   }, []);
 
-  const handleSetDefaultDriveSource = useCallback(
+  const handlePickBooksFromDrive = useCallback(async () => {
+    if (!driveAuthRef.current.connected) {
+      showToast('Inicia sesión con Google primero para elegir libros de Drive.', 'info');
+      return;
+    }
+    const picked = await pickDriveBookFilesWithGooglePicker();
+    if (picked.length === 0) return;
+
+    const ids = lumaWorkspaceIdsRef.current ?? (await provisionAndSyncLumaDrive());
+    let importedCount = 0;
+
+    for (const item of picked) {
+      try {
+        const meta = await getDriveFileMetadata(item.id);
+        if (!meta) continue;
+        // Move into LUMA/Libros if user owns it and it isn't already there
+        if (ids && meta.parents && !meta.parents.includes(ids.librosFolderId)) {
+          try {
+            await moveDriveFile(item.id, meta.parents[0], ids.librosFolderId);
+            importedCount += 1;
+            continue;
+          } catch {
+            // Shared file or non-movable parent: download & materialize directly into Library
+          }
+        } else if (ids && meta.parents?.includes(ids.librosFolderId)) {
+          importedCount += 1;
+          continue;
+        }
+
+        // Fallback: download into local cache and open/add to Biblioteca directly
+        const fakeItem: DriveFileItem = {
+          id: item.id,
+          name: item.name,
+          mimeType: meta.mimeType || item.mimeType || 'application/octet-stream',
+          size: meta.size,
+          modifiedTime: meta.modifiedTime || new Date().toISOString(),
+          sourceId: LUMA_LIBROS_SOURCE_ID,
+          parentFolderId: meta.parents?.[0] ?? '',
+          isFolder: false,
+          category: 'book',
+          downloaded: false,
+        };
+        const res = await downloadDriveFileResumable(fakeItem, { onProgress: () => undefined });
+        if (res.status === 'completed') {
+          const browserFile = new File([res.blob], item.name, { type: fakeItem.mimeType });
+          const doc = await importFromBrowserFile(browserFile);
+          const linkedDoc: LumaDocument = {
+            ...doc,
+            driveFileId: item.id,
+            driveSourceId: LUMA_LIBROS_SOURCE_ID,
+            driveModifiedTime: meta.modifiedTime,
+            driveMimeType: fakeItem.mimeType,
+            fileSizeBytes: meta.size || res.blob.size,
+            syncState: 'synced',
+          };
+          setWorkspace((prev) => ({
+            ...prev,
+            documents: prev.documents.some((d) => d.driveFileId === item.id)
+              ? prev.documents
+              : [linkedDoc, ...prev.documents],
+          }));
+          importedCount += 1;
+        }
+      } catch {
+        // continue remaining files
+      }
+    }
+
+    await refreshSource(LUMA_LIBROS_SOURCE_ID);
+    showToast(
+      importedCount > 0
+        ? `${importedCount} archivo(s) vinculado(s) con LUMA/Libros.`
+        : 'No se pudieron importar los archivos seleccionados.',
+      importedCount > 0 ? 'success' : 'error'
+    );
+  }, [provisionAndSyncLumaDrive, refreshSource, showToast]);
+
+  const handleMigrateLegacySource = useCallback(
+    async (sourceId: string): Promise<{ movedCount: number; failedCount: number }> => {
+      const src = driveSourcesRef.current.find((s) => s.id === sourceId && !s.managedRole);
+      const ids = lumaWorkspaceIdsRef.current;
+      if (!src || !ids) {
+        return { movedCount: 0, failedCount: 0 };
+      }
+      const result = await migrateLegacySourceToLuma(src, ids);
+      if (result.movedCount > 0) {
+        await refreshSource(LUMA_LIBROS_SOURCE_ID);
+        await refreshSource(LUMA_CUADERNOS_SOURCE_ID);
+      }
+      if (result.failedCount === 0) {
+        setDriveSources((prev) => prev.filter((s) => s.id !== sourceId));
+        setFilesBySource((prev) => {
+          const clone = { ...prev };
+          delete clone[sourceId];
+          return clone;
+        });
+      } else {
+        setDriveSources((prev) =>
+          prev.map((s) => (s.id === sourceId ? { ...s, isLegacyReadOnly: true } : s))
+        );
+        await refreshSource(sourceId);
+      }
+      return result;
+    },
+    [refreshSource]
+  );
+
+  const handleKeepLegacySourceReadOnly = useCallback(
     (sourceId: string) => {
       setDriveSources((prev) =>
-        prev.map((s) => ({ ...s, isDefault: s.id === sourceId }))
+        prev.map((s) =>
+          s.id === sourceId ? { ...s, isLegacyReadOnly: true, active: true, isDefault: false } : s
+        )
       );
-      showToast('Carpeta de guardado por defecto actualizada.', 'success');
+      showToast('Carpeta mantenida como fuente adicional de solo lectura.', 'info');
     },
     [showToast]
   );
 
   const handleDeleteDriveSource = useCallback(
     (sourceId: string) => {
-      setDriveSources((prev) => {
-        const next = prev.filter((s) => s.id !== sourceId);
-        if (next.length > 0 && !next.some((s) => s.isDefault)) {
-          next[0] = { ...next[0], isDefault: true };
-        }
-        return next;
-      });
+      setDriveSources((prev) => prev.filter((s) => s.id !== sourceId || Boolean(s.managedRole)));
       setFilesBySource((prev) => {
         const clone = { ...prev };
         delete clone[sourceId];
@@ -1126,20 +1259,30 @@ export default function App() {
   /* --------------------------------------------------------------------------
    * Sync Notebook / File to Google Drive + Conflict Detection + Offline Queue
    * ------------------------------------------------------------------------*/
-  const resolveTargetDriveSource = useCallback((preferredSourceId?: string): DriveSource | null => {
-    const list = driveSourcesRef.current;
-    if (preferredSourceId) {
-      const found = list.find((s) => s.id === preferredSourceId);
-      if (found) return found;
-    }
-    return list.find((s) => s.active && s.isDefault) ?? list.find((s) => s.active) ?? null;
-  }, []);
+  const resolveTargetDriveSource = useCallback(
+    (preferredSourceId?: string, kind: 'notebook' | 'book' = 'notebook'): DriveSource | null => {
+      const list = driveSourcesRef.current;
+      const managedTargetId =
+        kind === 'notebook' ? LUMA_CUADERNOS_SOURCE_ID : LUMA_LIBROS_SOURCE_ID;
+      const managed = list.find((s) => s.id === managedTargetId);
+      if (managed) return managed;
+      if (preferredSourceId) {
+        const found = list.find((s) => s.id === preferredSourceId && !s.isLegacyReadOnly);
+        if (found) return found;
+      }
+      return list.find((s) => s.active && !s.isLegacyReadOnly) ?? null;
+    },
+    []
+  );
 
   const syncNotebookToDrive = useCallback(
     async (nb: LumaNotebook, explicitSourceId?: string, forceOverwrite = false) => {
-      const targetSource = resolveTargetDriveSource(explicitSourceId ?? nb.driveSourceId);
+      const targetSource = resolveTargetDriveSource(
+        explicitSourceId ?? nb.driveSourceId,
+        'notebook'
+      );
       if (!targetSource) {
-        showToast('Agrega primero una carpeta en Fuentes para sincronizar con Drive.', 'info');
+        showToast('Inicia sesión con Google Drive en Ajustes para sincronizar en LUMA/Cuadernos.', 'info');
         setSettingsTab('sources');
         setSettingsOpen(true);
         return;
@@ -1265,8 +1408,8 @@ export default function App() {
   );
 
   const uploadImportedDocToDrive = useCallback(
-    async (doc: LumaDocument, rawFile: File | undefined, sourceId: string) => {
-      const targetSource = resolveTargetDriveSource(sourceId);
+    async (doc: LumaDocument, rawFile: File | undefined, sourceId?: string) => {
+      const targetSource = resolveTargetDriveSource(sourceId, 'book');
       if (!targetSource) return;
 
       const contentBlob: Blob =
@@ -1387,14 +1530,9 @@ export default function App() {
 
   const handleSyncNow = useCallback(async () => {
     if (!driveAuthRef.current.connected) {
-      if (driveSourcesRef.current.length === 0) {
-        setSettingsTab('sources');
-        setSettingsOpen(true);
-        showToast('Conecta tu cuenta de Google Drive en Ajustes → Fuentes.', 'info');
-      } else {
-        navigatePrimary('sources');
-        showToast('Inicia sesión con Google Drive para sincronizar tus carpetas.', 'info');
-      }
+      setSettingsTab('sources');
+      setSettingsOpen(true);
+      showToast('Inicia sesión con Google en Ajustes → Fuentes (Drive) para sincronizar.', 'info');
       return;
     }
     setIsSyncing(true);
@@ -1522,8 +1660,8 @@ export default function App() {
     // Open directly inside Luma's top in-app tab strip for fast tab switching!
     openNotebookTabDirect(nb);
 
-    // If user has active Drive sources configured, ask where to save/sync
-    if (driveSourcesRef.current.some((s) => s.active)) {
+    // If LUMA/Cuadernos workspace is active, ask whether to save to Drive or keep local-only
+    if (driveSourcesRef.current.some((s) => s.active && s.managedRole === 'cuadernos')) {
       setPendingSaveDest({ kind: 'notebook', notebook: nb });
     }
   };
@@ -1537,7 +1675,7 @@ export default function App() {
     if (docs.length === 0) return;
     setWorkspace((prev) => ({ ...prev, documents: [...docs, ...prev.documents] }));
     openDocumentTabDirect(docs[0]);
-    if (driveSourcesRef.current.some((s) => s.active)) {
+    if (driveSourcesRef.current.some((s) => s.active && s.managedRole === 'libros')) {
       setPendingSaveDest({
         kind: 'files',
         files: docs.map((doc, idx) => ({ doc, rawFile: rawFiles?.[idx] })),
@@ -2082,11 +2220,9 @@ export default function App() {
                   onSelectBrowseSource={handleSelectBrowseSource}
                   onTapDriveFile={(file, thumb) => void handleTapDriveFile(file, thumb)}
                   onOpenFileMenu={openDriveFileContextMenu}
-                  onAddSourceByLink={handleAddDriveSourceByLink}
-                  onPickFolderWithGooglePicker={handlePickDriveFolder}
-                  onToggleSourceActive={handleToggleDriveSourceActive}
-                  onSetDefaultSource={handleSetDefaultDriveSource}
-                  onDeleteSource={handleDeleteDriveSource}
+                  onPickBooksFromDrive={handlePickBooksFromDrive}
+                  onOpenDriveInWeb={handleOpenDriveInWeb}
+                  onDeleteLegacySource={handleDeleteDriveSource}
                   onOpenDriveSettings={() => openSettings('sources')}
                   onSignInGoogle={handleCoreSignInGoogle}
                 />
@@ -2117,6 +2253,7 @@ export default function App() {
                   onOpenLocalDocMenu={openLocalDocContextMenu}
                   onOpenLocalNotebookMenu={openLocalNotebookContextMenu}
                   onOpenSourcesTab={() => navigatePrimary('sources')}
+                  onPickBooksFromDrive={() => void handlePickBooksFromDrive()}
                   onNavigateTab={(kind) => navigatePrimary(kind)}
                   onOpenCreateModal={openCreateModal}
                   onOpenDocument={openDocument}
@@ -2265,7 +2402,7 @@ export default function App() {
       {/* Guía rápida de Luma */}
       <GuideModal open={guideOpen} onClose={() => setGuideOpen(false)} />
 
-      {/* Configuración (Apariencia, Fuentes Drive, Lectura, Inmersivo, Diccionario, Privacidad, Acerca) */}
+      {/* Configuración (Apariencia, LUMA en tu Drive, Lectura, Inmersivo, Diccionario, Privacidad, Acerca) */}
       <SettingsModal
         open={settingsOpen}
         initialTab={settingsTab}
@@ -2273,6 +2410,8 @@ export default function App() {
         viewport={viewport}
         driveAuth={driveAuth}
         driveSources={driveSources}
+        lumaWorkspaceIds={lumaWorkspaceIds}
+        isSyncingDrive={isSyncing}
         storageQuota={storageQuota}
         pendingSyncCount={syncQueue.length}
         onClose={() => setSettingsOpen(false)}
@@ -2280,10 +2419,11 @@ export default function App() {
         onExportBackup={handleExportBackup}
         onSignInDrive={handleSignInDrive}
         onSignOutDrive={handleSignOutDrive}
-        onAddDriveSourceByLink={handleAddDriveSourceByLink}
-        onPickDriveFolder={handlePickDriveFolder}
-        onToggleDriveSourceActive={handleToggleDriveSourceActive}
-        onSetDefaultDriveSource={handleSetDefaultDriveSource}
+        onSyncDriveNow={handleSyncNow}
+        onOpenDriveFolderInWeb={handleOpenDriveInWeb}
+        onPickBooksFromDrive={handlePickBooksFromDrive}
+        onMigrateLegacySource={handleMigrateLegacySource}
+        onKeepLegacySourceReadOnly={handleKeepLegacySourceReadOnly}
         onDeleteDriveSource={handleDeleteDriveSource}
         onFreeLocalCache={handleFreeLocalCache}
       />
@@ -2361,7 +2501,7 @@ export default function App() {
             if (nb) void syncNotebookToDrive(nb);
           } else if (contextTarget.kind === 'local_doc') {
             const doc = workspace.documents.find((d) => d.id === contextTarget.id);
-            const targetSrc = resolveTargetDriveSource(doc?.driveSourceId);
+            const targetSrc = resolveTargetDriveSource(doc?.driveSourceId, 'book');
             if (doc && targetSrc) {
               void uploadImportedDocToDrive(doc, undefined, targetSrc.id);
             } else {
@@ -2499,7 +2639,7 @@ export default function App() {
         onClose={() => setActiveConflict(null)}
       />
 
-      {/* Save Destination Modal when creating notebook or importing files with active Drive sources */}
+      {/* Save Destination Modal when creating notebook or importing files with active Drive workspace */}
       <SaveDestinationModal
         open={Boolean(pendingSaveDest)}
         itemLabel={
@@ -2509,7 +2649,13 @@ export default function App() {
               ? pendingSaveDest.files.map((f) => f.doc.title).join(', ')
               : ''
         }
-        sources={driveSources}
+        sources={driveSources.filter((s) =>
+          pendingSaveDest?.kind === 'notebook'
+            ? s.managedRole === 'cuadernos'
+            : pendingSaveDest?.kind === 'files'
+              ? s.managedRole === 'libros'
+              : !s.isLegacyReadOnly
+        )}
         onConfirm={(sourceId) => {
           const item = pendingSaveDest;
           setPendingSaveDest(null);

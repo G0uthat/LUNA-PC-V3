@@ -1,9 +1,6 @@
 name: Build PC (Windows)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 jobs:
@@ -27,23 +24,19 @@ jobs:
       - name: Instalar dependencias
         run: npm ci
 
-      - name: Compilar Setup (.exe instalador) + Portable (.exe)
-        run: |
-          npm run build:electron
-          npx electron-builder --win nsis portable --x64
+      - name: Compilar Setup unificado (.exe Completa / Portable)
+        run: npm run dist:win
 
       - name: Listar resultado
         shell: pwsh
         run: Get-ChildItem -Recurse -Path release -ErrorAction SilentlyContinue | Select-Object FullName, Length
 
-      - name: Subir artefactos (.exe instalador y portable)
+      - name: Subir artefacto (.exe Setup)
         uses: actions/upload-artifact@v4
         with:
           name: luna-pc-windows-exe
           path: |
             desktop/release/*.exe
-            desktop/release/*Setup*.exe
-            desktop/release/*Portable*.exe
           if-no-files-found: fail
 
       - name: Publicar Release (solo con tag)

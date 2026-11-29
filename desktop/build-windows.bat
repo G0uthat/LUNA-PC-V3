@@ -15,11 +15,11 @@ echo [1/2] Instalando dependencias...
 call npm install
 if %errorlevel% neq 0 pause & exit /b 1
 
-echo [2/2] Compilando instalador y ejecutable portable (.exe)...
+echo [2/2] Compilando instalador unificado Completa / Portable (.exe)...
 call npm run dist:win
 if %errorlevel% neq 0 pause & exit /b 1
 
 echo.
-echo Listo! Encontraras los ejecutables en: desktop\release\
+echo Listo! Encontraras el instalador en: desktop\release\
 explorer release
 pause

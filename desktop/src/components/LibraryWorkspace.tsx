@@ -50,6 +50,7 @@ interface LibraryWorkspaceProps {
   onOpenLocalDocMenu?: (doc: LumaDocument) => void;
   onOpenLocalNotebookMenu?: (nb: LumaNotebook) => void;
   onOpenSourcesTab?: () => void;
+  onPickBooksFromDrive?: () => void;
   onNavigateTab: (kind: 'library' | 'sagas' | 'notebooks') => void;
   onOpenCreateModal: (section?: 'notebook' | 'saga') => void;
   onOpenDocument: (docId: string, unitIndex?: number) => void;
@@ -198,6 +199,7 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
   onOpenLocalDocMenu,
   onOpenLocalNotebookMenu,
   onOpenSourcesTab,
+  onPickBooksFromDrive,
   onNavigateTab,
   onOpenCreateModal,
   onOpenDocument,
@@ -310,6 +312,32 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
       )
       .slice(0, 12);
   }, [driveFiles, trimmedQuery]);
+
+  // Books from LUMA/Libros not already materialized into local documents
+  const cloudLibraryBooks = useMemo(() => {
+    const localDriveIds = new Set(documents.map((d) => d.driveFileId).filter(Boolean));
+    const q = trimmedQuery.toLowerCase();
+    return driveFiles.filter((f) => {
+      if (f.isFolder) return false;
+      if (f.category === 'notebook' || f.name.toLowerCase().endsWith('.luma.json')) return false;
+      if (localDriveIds.has(f.id)) return false;
+      if (q && !f.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [driveFiles, documents, trimmedQuery]);
+
+  // Notebooks from LUMA/Cuadernos not already downloaded locally
+  const cloudNotebooks = useMemo(() => {
+    const localDriveIds = new Set(notebooks.map((n) => n.driveFileId).filter(Boolean));
+    const q = trimmedQuery.toLowerCase();
+    return driveFiles.filter((f) => {
+      if (f.isFolder) return false;
+      if (f.category !== 'notebook' && !f.name.toLowerCase().endsWith('.luma.json')) return false;
+      if (localDriveIds.has(f.id)) return false;
+      if (q && !f.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [driveFiles, notebooks, trimmedQuery]);
 
   // Global search across ALL documents (title, metadata & full chapter/slide/manhwa text)
   const documentHits = useMemo<DocumentSearchHit[]>(() => {
@@ -1246,6 +1274,41 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
                 </div>
               ))}
             </div>
+
+            {mode === 'notebooks' && driveConnected && cloudNotebooks.length > 0 && (
+              <div className="space-y-3 pt-4 border-t border-[var(--luma-border)]">
+                <div className="flex items-center gap-2 text-xs font-bold text-[var(--luma-ink-muted)]">
+                  <Cloud className="w-3.5 h-3.5 text-[var(--luma-accent)]" />
+                  <span>Disponibles en LUMA/Cuadernos (Google Drive)</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {cloudNotebooks.map((file) => (
+                    <div
+                      key={file.id}
+                      onClick={() => onTapDriveFile?.(file, driveThumbMapRef.current[file.id])}
+                      className="p-3.5 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] hover:border-[var(--luma-accent)]/70 transition-colors cursor-pointer flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-12 rounded-lg bg-[var(--luma-accent-soft)] text-[var(--luma-accent)] flex items-center justify-center shrink-0">
+                          <PenTool className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold truncate">
+                            {file.name.replace(/\.luma\.json$/i, '')}
+                          </div>
+                          <div className="text-[11px] text-[var(--luma-ink-muted)] mt-0.5">
+                            En LUMA/Cuadernos · {formatBytes(file.size)}
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-semibold text-[var(--luma-accent)] shrink-0">
+                        Abrir
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
         )}
 
@@ -1407,6 +1470,82 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
             </div>
 
             {renderBookGrid(documentHits)}
+
+            {/* Books inside LUMA/Libros (Google Drive) */}
+            {mode === 'library' && driveConnected && (cloudLibraryBooks.length > 0 || onPickBooksFromDrive) && (
+              <div className="space-y-3 pt-4 border-t border-[var(--luma-border)]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Cloud className="w-4 h-4 text-[var(--luma-accent)]" />
+                    <h3 className="text-sm font-bold tracking-tight">
+                      En LUMA/Libros (Google Drive)
+                    </h3>
+                    {cloudLibraryBooks.length > 0 && (
+                      <span className="text-xs text-[var(--luma-ink-muted)] tabular-nums">
+                        {cloudLibraryBooks.length}
+                      </span>
+                    )}
+                  </div>
+                  {onPickBooksFromDrive && (
+                    <button
+                      type="button"
+                      onClick={onPickBooksFromDrive}
+                      className="h-8 px-3 rounded-lg bg-[var(--luma-accent-soft)] text-[var(--luma-accent)] text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Elegir libro de Drive</span>
+                    </button>
+                  )}
+                </div>
+
+                {cloudLibraryBooks.length > 0 ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                    {cloudLibraryBooks.map((file) => (
+                      <div
+                        key={file.id}
+                        onClick={() => onTapDriveFile?.(file, driveThumbMapRef.current[file.id])}
+                        onContextMenu={(e) => {
+                          if (!onOpenDriveFileMenu) return;
+                          e.preventDefault();
+                          onOpenDriveFileMenu(file);
+                        }}
+                        className="group relative rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] hover:border-[var(--luma-accent)]/70 transition-all cursor-pointer overflow-hidden flex flex-col"
+                      >
+                        <div className="relative aspect-[4/5]">
+                          <LazyDriveThumb
+                            file={file}
+                            className="w-full h-full"
+                            onResolved={(url) => {
+                              driveThumbMapRef.current[file.id] = url;
+                            }}
+                          />
+                          <span
+                            className={`absolute top-2 left-2 h-6 px-2 rounded-full text-[10px] font-bold inline-flex items-center gap-1 backdrop-blur-md shadow-xs ${
+                              file.downloaded
+                                ? 'bg-emerald-600/90 text-white'
+                                : 'bg-black/60 text-white'
+                            }`}
+                          >
+                            {file.downloaded ? 'Local' : 'Drive'}
+                          </span>
+                        </div>
+                        <div className="p-2.5 space-y-0.5">
+                          <div className="text-xs font-semibold truncate">{file.name}</div>
+                          <div className="text-[10px] text-[var(--luma-ink-muted)] flex items-center justify-between gap-1">
+                            <span className="truncate">LUMA/Libros</span>
+                            <span className="tabular-nums shrink-0">{formatBytes(file.size)}</span>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[var(--luma-ink-muted)]">
+                    Importa un libro en Luma para guardarlo en LUMA/Libros, o usa «Elegir libro de Drive» para traer uno que ya tengas en tu Google Drive.
+                  </p>
+                )}
+              </div>
+            )}
           </section>
         )}
 

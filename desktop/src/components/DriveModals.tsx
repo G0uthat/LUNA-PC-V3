@@ -480,7 +480,7 @@ export const DriveContextMenu: React.FC<DriveContextMenuProps> = ({
             <div className="text-xs font-semibold">Mover archivo a otra fuente de Drive</div>
             <div className="space-y-1.5 max-h-[240px] overflow-y-auto">
               {sources
-                .filter((s) => s.id !== target.sourceId)
+                .filter((s) => s.id !== target.sourceId && !s.isLegacyReadOnly)
                 .map((src) => (
                   <button
                     key={src.id}
@@ -491,7 +491,7 @@ export const DriveContextMenu: React.FC<DriveContextMenuProps> = ({
                     }}
                     className="w-full h-11 px-3 rounded-xl border border-[var(--luma-border)] hover:border-[var(--luma-accent)] flex items-center gap-2.5 text-xs font-semibold"
                   >
-                    <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: src.color }} />
+                    <FolderInput className="w-4 h-4 text-[var(--luma-accent)] shrink-0" />
                     <span className="truncate">{src.name}</span>
                   </button>
                 ))}
@@ -730,13 +730,15 @@ export const SaveDestinationModal: React.FC<SaveDestinationModalProps> = ({
   onConfirm,
   onClose,
 }) => {
-  const activeSources = sources.filter((s) => s.active);
-  const defaultSrc = activeSources.find((s) => s.isDefault) ?? activeSources[0];
+  const activeSources = sources.filter((s) => s.active && !s.isLegacyReadOnly);
+  const defaultSrc = activeSources[0];
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(defaultSrc?.id ?? null);
 
   React.useEffect(() => {
     if (open) {
-      const def = sources.find((s) => s.active && s.isDefault) ?? sources.find((s) => s.active);
+      const def =
+        sources.find((s) => s.active && !s.isLegacyReadOnly) ??
+        sources.find((s) => s.active);
       setSelectedSourceId(def?.id ?? null);
     }
   }, [open, sources]);
@@ -781,11 +783,11 @@ export const SaveDestinationModal: React.FC<SaveDestinationModalProps> = ({
                 }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: src.color }} />
+                  <Cloud className="w-4 h-4 text-[var(--luma-accent)] shrink-0" />
                   <div className="min-w-0">
                     <div className="text-xs font-bold truncate">{src.name}</div>
                     <div className="text-[11px] text-[var(--luma-ink-muted)]">
-                      Google Drive {src.isDefault ? '· Por defecto' : ''}
+                      Carpeta automática en tu Google Drive
                     </div>
                   </div>
                 </div>

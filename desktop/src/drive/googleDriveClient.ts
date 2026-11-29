@@ -14,7 +14,16 @@ import { loadGoogleGsiScript } from './googleGsiLoader';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
-const FOLDER_MIME = 'application/vnd.google-apps.folder';
+export const FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+export function escapeDriveQueryValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function extractGoogleAppIdFromClientId(clientId: string): string | null {
+  const match = clientId.trim().match(/^(\d{6,})-/);
+  return match ? match[1] : null;
+}
 
 export const GOOGLE_OAUTH_SCOPES = [
   'openid',
@@ -334,7 +343,7 @@ export function signOutGoogleDrive(): void {
 }
 
 /* --------------------------------------------------------------------------
- * Google Picker (for selecting folders cleanly under drive.file or drive)
+ * Google Picker (folders & book files under drive.file)
  * ------------------------------------------------------------------------*/
 export async function pickDriveFolderWithGooglePicker(
   apiKey?: string
@@ -365,6 +374,8 @@ export async function pickDriveFolderWithGooglePicker(
     const builder = new pickerNs.PickerBuilder();
     builder.addView(view);
     builder.setOAuthToken(token);
+    const appId = extractGoogleAppIdFromClientId(LUMA_CORE_CONFIG.publicGoogleClientId);
+    if (appId) builder.setAppId(appId);
     if (apiKey?.trim()) {
       builder.setDeveloperKey(apiKey.trim());
     }
@@ -374,6 +385,75 @@ export async function pickDriveFolderWithGooglePicker(
         resolve({ id: data.docs[0].id, name: data.docs[0].name });
       } else if (data.action === pickerNs.Action.CANCEL) {
         resolve(null);
+      }
+    });
+    builder.build().setVisible(true);
+  });
+}
+
+export async function pickDriveBookFilesWithGooglePicker(
+  apiKey?: string
+): Promise<Array<{ id: string; name: string; mimeType?: string }>> {
+  const token = getInMemoryAccessToken();
+  if (!token) {
+    throw new Error('Inicia sesión con Google antes de importar archivos desde Drive.');
+  }
+  if (!window.gapi) {
+    throw new Error('Google Picker aún no está disponible. Verifica tu conexión o bloqueadores.');
+  }
+
+  await new Promise<void>((resolve) => {
+    window.gapi!.load('picker', () => resolve());
+  });
+
+  const pickerNs = window.google?.picker;
+  if (!pickerNs) {
+    throw new Error('No se pudo inicializar Google Picker.');
+  }
+
+  return new Promise<Array<{ id: string; name: string; mimeType?: string }>>((resolve) => {
+    const view = new pickerNs.DocsView(pickerNs.ViewId.DOCS);
+    view.setIncludeFolders(true);
+    view.setSelectFolderEnabled(false);
+    view.setMimeTypes(
+      [
+        'application/pdf',
+        'application/epub+zip',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        'text/plain',
+        'text/markdown',
+        'application/x-fictionbook+xml',
+        'application/octet-stream',
+        'image/png',
+        'image/jpeg',
+        'image/webp',
+      ].join(',')
+    );
+
+    const builder = new pickerNs.PickerBuilder();
+    builder.addView(view);
+    if (pickerNs.Feature?.MULTISELECT_ENABLED) {
+      builder.enableFeature(pickerNs.Feature.MULTISELECT_ENABLED);
+    }
+    builder.setOAuthToken(token);
+    const appId = extractGoogleAppIdFromClientId(LUMA_CORE_CONFIG.publicGoogleClientId);
+    if (appId) builder.setAppId(appId);
+    if (apiKey?.trim()) {
+      builder.setDeveloperKey(apiKey.trim());
+    }
+    builder.setTitle('Selecciona libros o documentos de Google Drive para Luma');
+    builder.setCallback((data) => {
+      if (data.action === pickerNs.Action.PICKED && data.docs && data.docs.length > 0) {
+        resolve(
+          data.docs.map((d) => ({
+            id: d.id,
+            name: d.name,
+            mimeType: d.mimeType,
+          }))
+        );
+      } else if (data.action === pickerNs.Action.CANCEL) {
+        resolve([]);
       }
     });
     builder.build().setVisible(true);
@@ -772,8 +852,9 @@ export async function uploadFileResumable(params: {
   mimeType: string;
   content: Blob | string;
   existingFileId?: string;
+  appProperties?: Record<string, string>;
   onProgress?: (percent: number) => void;
-}): Promise<{ id: string; modifiedTime: string; size: number }> {
+}): Promise<{ id: string; modifiedTime: string; size: number; webViewLink?: string }> {
   const token = getInMemoryAccessToken();
   if (!token) throw new Error('401 unauthenticated');
 
@@ -784,8 +865,8 @@ export async function uploadFileResumable(params: {
 
   const isUpdate = Boolean(params.existingFileId);
   const initUrl = isUpdate
-    ? `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(params.existingFileId!)}?uploadType=resumable&fields=id,modifiedTime,size&supportsAllDrives=true`
-    : `${DRIVE_UPLOAD_API}/files?uploadType=resumable&fields=id,modifiedTime,size&supportsAllDrives=true`;
+    ? `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(params.existingFileId!)}?uploadType=resumable&fields=id,modifiedTime,size,webViewLink&supportsAllDrives=true`
+    : `${DRIVE_UPLOAD_API}/files?uploadType=resumable&fields=id,modifiedTime,size,webViewLink&supportsAllDrives=true`;
 
   const metadata: Record<string, unknown> = {
     name: params.fileName,
@@ -793,6 +874,9 @@ export async function uploadFileResumable(params: {
   };
   if (!isUpdate) {
     metadata.parents = [params.parentFolderId];
+  }
+  if (params.appProperties) {
+    metadata.appProperties = params.appProperties;
   }
 
   // Step 1: Initiate resumable upload session
@@ -853,7 +937,12 @@ export async function uploadFileResumable(params: {
         const errText = await putRes.text().catch(() => '');
         throw new Error(`${putRes.status} ${errText || putRes.statusText}`);
       }
-      finalMeta = (await putRes.json()) as { id: string; modifiedTime?: string; size?: string };
+      finalMeta = (await putRes.json()) as {
+        id: string;
+        modifiedTime?: string;
+        size?: string;
+        webViewLink?: string;
+      };
       offset = blob.size;
       params.onProgress?.(100);
     }
@@ -863,32 +952,133 @@ export async function uploadFileResumable(params: {
     id: finalMeta?.id ?? params.existingFileId ?? '',
     modifiedTime: finalMeta?.modifiedTime ?? new Date().toISOString(),
     size: Number(finalMeta?.size ?? blob.size) || blob.size,
+    webViewLink: finalMeta?.webViewLink,
   };
 }
 
 /* --------------------------------------------------------------------------
- * Metadata, Rename, Move, Delete (Drive v3)
+ * Lookup, Folder Creation, JSON Read, Metadata, Rename, Move, Delete
  * ------------------------------------------------------------------------*/
-export async function getDriveFileMetadata(
-  fileId: string
-): Promise<{ id: string; name: string; modifiedTime: string; size: number } | null> {
+export async function findDriveItem(params: {
+  parentId?: string;
+  name: string;
+  alternateNames?: string[];
+  mimeType?: string;
+  appPropertyRole?: string;
+}): Promise<{ id: string; name: string; webViewLink?: string; modifiedTime?: string } | null> {
+  const fields = encodeURIComponent('files(id,name,mimeType,webViewLink,modifiedTime)');
+  const parentClause = params.parentId
+    ? `'${escapeDriveQueryValue(params.parentId)}' in parents and `
+    : '';
+  const mimeClause = params.mimeType
+    ? ` and mimeType = '${escapeDriveQueryValue(params.mimeType)}'`
+    : '';
+
+  // 1. Search by appProperties first (stable across renames or locales)
+  if (params.appPropertyRole) {
+    const qProp = encodeURIComponent(
+      `${parentClause}trashed = false${mimeClause} and appProperties has { key='lumaApp' and value='1' } and appProperties has { key='lumaRole' and value='${escapeDriveQueryValue(params.appPropertyRole)}' }`
+    );
+    const resProp = await driveFetch(
+      `${DRIVE_API}/files?q=${qProp}&fields=${fields}&pageSize=5&orderBy=modifiedTime desc&supportsAllDrives=true&includeItemsFromAllDrives=true`
+    );
+    const dataProp = (await resProp.json()) as {
+      files?: Array<{ id: string; name: string; webViewLink?: string; modifiedTime?: string }>;
+    };
+    if (dataProp.files && dataProp.files.length > 0) {
+      return dataProp.files[0];
+    }
+  }
+
+  // 2. Fallback search by exact name (and optional alternate names like LUMA vs Luma)
+  const namesToTry = [params.name, ...(params.alternateNames ?? [])];
+  for (const candidateName of namesToTry) {
+    const qName = encodeURIComponent(
+      `${parentClause}trashed = false${mimeClause} and name = '${escapeDriveQueryValue(candidateName)}'`
+    );
+    const resName = await driveFetch(
+      `${DRIVE_API}/files?q=${qName}&fields=${fields}&pageSize=5&orderBy=modifiedTime desc&supportsAllDrives=true&includeItemsFromAllDrives=true`
+    );
+    const dataName = (await resName.json()) as {
+      files?: Array<{ id: string; name: string; webViewLink?: string; modifiedTime?: string }>;
+    };
+    if (dataName.files && dataName.files.length > 0) {
+      return dataName.files[0];
+    }
+  }
+
+  return null;
+}
+
+export async function createDriveFolder(params: {
+  name: string;
+  parentId?: string;
+  appProperties?: Record<string, string>;
+}): Promise<{ id: string; name: string; webViewLink?: string }> {
+  const fields = encodeURIComponent('id,name,webViewLink');
+  const body: Record<string, unknown> = {
+    name: params.name,
+    mimeType: FOLDER_MIME,
+  };
+  if (params.parentId) {
+    body.parents = [params.parentId];
+  }
+  if (params.appProperties) {
+    body.appProperties = params.appProperties;
+  }
+
+  const res = await driveFetch(`${DRIVE_API}/files?fields=${fields}&supportsAllDrives=true`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json()) as { id: string; name: string; webViewLink?: string };
+  return data;
+}
+
+export async function downloadDriveFileJson<T>(fileId: string): Promise<T | null> {
   try {
     const res = await driveFetch(
-      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=id,name,modifiedTime,size,trashed&supportsAllDrives=true`
+      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`
+    );
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function getDriveFileMetadata(fileId: string): Promise<{
+  id: string;
+  name: string;
+  mimeType?: string;
+  modifiedTime: string;
+  size: number;
+  webViewLink?: string;
+  parents?: string[];
+} | null> {
+  try {
+    const res = await driveFetch(
+      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,modifiedTime,size,trashed,webViewLink,parents&supportsAllDrives=true`
     );
     const data = (await res.json()) as {
       id: string;
       name: string;
+      mimeType?: string;
       modifiedTime?: string;
       size?: string;
       trashed?: boolean;
+      webViewLink?: string;
+      parents?: string[];
     };
     if (data.trashed) return null;
     return {
       id: data.id,
       name: data.name,
+      mimeType: data.mimeType,
       modifiedTime: data.modifiedTime ?? '',
       size: Number(data.size ?? 0) || 0,
+      webViewLink: data.webViewLink,
+      parents: data.parents,
     };
   } catch {
     return null;

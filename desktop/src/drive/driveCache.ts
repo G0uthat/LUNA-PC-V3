@@ -1,4 +1,9 @@
-import { DriveSource, StorageQuotaInfo, SyncQueueJob } from './driveTypes';
+import {
+  DriveSource,
+  LumaDriveWorkspaceIds,
+  StorageQuotaInfo,
+  SyncQueueJob,
+} from './driveTypes';
 
 const CACHE_DB_NAME = 'luma_drive_cache_v1';
 const CACHE_DB_VERSION = 1;
@@ -6,6 +11,7 @@ const FILES_STORE = 'cached_files';
 const THUMBS_STORE = 'thumbnails';
 const QUEUE_STORE = 'sync_queue';
 const SOURCES_LS_KEY = 'luma_drive_sources_v1';
+const WORKSPACE_IDS_LS_KEY = 'luma_drive_workspace_ids_v1';
 
 export interface CachedDriveFileRecord {
   fileId: string;
@@ -41,7 +47,7 @@ function openCacheDb(): Promise<IDBDatabase> {
 }
 
 /* --------------------------------------------------------------------------
- * Drive Sources Persistence
+ * Drive Sources & Managed LUMA Workspace IDs Persistence
  * ------------------------------------------------------------------------*/
 export function loadDriveSources(): DriveSource[] {
   try {
@@ -59,6 +65,43 @@ export function saveDriveSources(sources: DriveSource[]): void {
     localStorage.setItem(SOURCES_LS_KEY, JSON.stringify(sources));
   } catch {
     // ignore quota issues
+  }
+}
+
+export function loadLumaDriveWorkspaceIds(): LumaDriveWorkspaceIds | null {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_IDS_LS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LumaDriveWorkspaceIds>;
+    if (
+      parsed &&
+      typeof parsed.rootFolderId === 'string' &&
+      typeof parsed.librosFolderId === 'string' &&
+      typeof parsed.cuadernosFolderId === 'string' &&
+      typeof parsed.seriesFileId === 'string' &&
+      typeof parsed.configFileId === 'string'
+    ) {
+      return parsed as LumaDriveWorkspaceIds;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLumaDriveWorkspaceIds(ids: LumaDriveWorkspaceIds): void {
+  try {
+    localStorage.setItem(WORKSPACE_IDS_LS_KEY, JSON.stringify(ids));
+  } catch {
+    // ignore quota issues
+  }
+}
+
+export function clearLumaDriveWorkspaceIds(): void {
+  try {
+    localStorage.removeItem(WORKSPACE_IDS_LS_KEY);
+  } catch {
+    // ignore
   }
 }
 

@@ -2,12 +2,15 @@ import React, { useState } from 'react';
 import {
   BookOpen,
   Check,
+  CheckCircle2,
   Cloud,
   Copy,
   Download,
   ExternalLink,
   EyeOff,
-  FolderPlus,
+  FileJson,
+  Folder,
+  FolderInput,
   Gauge,
   HardDrive,
   Heart,
@@ -18,12 +21,12 @@ import {
   Monitor,
   Moon,
   Palette,
+  PenTool,
   Plus,
   RefreshCw,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
-  Star,
   Sun,
   Trash2,
   X,
@@ -43,6 +46,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 import {
   DriveAuthState,
   DriveSource,
+  LumaDriveWorkspaceIds,
   StorageQuotaInfo,
 } from '../drive/driveTypes';
 import { formatBytes } from '../drive/driveCache';
@@ -64,6 +68,8 @@ interface SettingsModalProps {
   viewport: ViewportProfile;
   driveAuth: DriveAuthState;
   driveSources: DriveSource[];
+  lumaWorkspaceIds: LumaDriveWorkspaceIds | null;
+  isSyncingDrive: boolean;
   storageQuota: StorageQuotaInfo | null;
   pendingSyncCount: number;
   onClose: () => void;
@@ -71,10 +77,11 @@ interface SettingsModalProps {
   onExportBackup: () => void;
   onSignInDrive: () => Promise<void>;
   onSignOutDrive: () => void;
-  onAddDriveSourceByLink: (link: string, name: string, color: string) => Promise<void>;
-  onPickDriveFolder: () => Promise<void>;
-  onToggleDriveSourceActive: (id: string) => void;
-  onSetDefaultDriveSource: (id: string) => void;
+  onSyncDriveNow: () => Promise<void>;
+  onOpenDriveFolderInWeb: () => void;
+  onPickBooksFromDrive: () => Promise<void>;
+  onMigrateLegacySource: (id: string) => Promise<{ movedCount: number; failedCount: number }>;
+  onKeepLegacySourceReadOnly: (id: string) => void;
   onDeleteDriveSource: (id: string) => void;
   onFreeLocalCache: () => Promise<void>;
 }
@@ -117,6 +124,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   viewport,
   driveAuth,
   driveSources,
+  lumaWorkspaceIds,
+  isSyncingDrive,
   storageQuota,
   pendingSyncCount,
   onClose,
@@ -124,10 +133,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onExportBackup,
   onSignInDrive,
   onSignOutDrive,
-  onAddDriveSourceByLink,
-  onPickDriveFolder,
-  onToggleDriveSourceActive,
-  onSetDefaultDriveSource,
+  onSyncDriveNow,
+  onOpenDriveFolderInWeb,
+  onPickBooksFromDrive,
+  onMigrateLegacySource,
+  onKeepLegacySourceReadOnly,
   onDeleteDriveSource,
   onFreeLocalCache,
 }) => {
@@ -141,9 +151,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [driveStatusMsg, setDriveStatusMsg] = useState<string | null>(null);
   const [driveErrorMsg, setDriveErrorMsg] = useState<string | null>(null);
-  const [driveBusy, setDriveBusy] = useState(false);
-  const [folderLinkInput, setFolderLinkInput] = useState('');
-  const [folderNameInput, setFolderNameInput] = useState('');
+  const [migratingSourceId, setMigratingSourceId] = useState<string | null>(null);
+
+  const legacySources = driveSources.filter((s) => !s.managedRole);
+  const librosSource = driveSources.find((s) => s.managedRole === 'libros');
+  const cuadernosSource = driveSources.find((s) => s.managedRole === 'cuadernos');
 
   React.useEffect(() => {
     if (open) {
@@ -522,19 +534,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </>
             )}
 
-            {/* TAB 2: FUENTES (GOOGLE DRIVE v3 ZERO-BACKEND) */}
+            {/* TAB 2: LUMA EN TU DRIVE (AUTO-PROVISIONED WORKSPACE) */}
             {tab === 'sources' && (
               <div className="space-y-5">
-                {/* Google Drive Connection Card */}
-                <section className="p-4 rounded-2xl border border-[var(--luma-border)] bg-[var(--luma-bg)] space-y-3.5">
-                  <div className="flex items-center gap-2.5">
-                    <Cloud className="w-4 h-4 text-[var(--luma-accent)] shrink-0" />
-                    <div>
-                      <div className="text-sm font-bold">Conexión directa con tu Google Drive</div>
-                      <div className="text-[11px] text-[var(--luma-ink-muted)]">
-                        Sincronización directa desde tu navegador, sin servidores propios
+                {/* LUMA en tu Drive Card */}
+                <section className="p-4 rounded-2xl border border-[var(--luma-border)] bg-[var(--luma-bg)] space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <Cloud className="w-4 h-4 text-[var(--luma-accent)] shrink-0" />
+                      <div>
+                        <div className="text-sm font-bold">LUMA en tu Drive</div>
+                        <div className="text-[11px] text-[var(--luma-ink-muted)]">
+                          Espacio automático compartido en todos tus dispositivos, sin pegar enlaces
+                        </div>
                       </div>
                     </div>
+
+                    <span
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1.5 ${
+                        driveAuth.connected
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                          : 'bg-[var(--luma-surface-alt)] text-[var(--luma-ink-muted)]'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          driveAuth.connected ? 'bg-emerald-500' : 'bg-[var(--luma-ink-muted)]'
+                        }`}
+                      />
+                      {driveAuth.connected
+                        ? `Conectado · ${driveAuth.email || driveAuth.name || 'Google Drive'}`
+                        : 'Sin conexión'}
+                    </span>
                   </div>
 
                   {!driveAuth.connected ? (
@@ -544,26 +575,165 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setDriveErrorMsg(null);
                         setDriveStatusMsg(null);
                         await onSignInDrive();
-                        setDriveStatusMsg('Sesión iniciada correctamente con Google Drive.');
+                        setDriveStatusMsg('Espacio LUMA verificado y conectado con tu Google Drive.');
                       }}
                       showDriveNote
                       compact
                     />
                   ) : (
-                    <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
-                      <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                        Conectado: {driveAuth.email || driveAuth.name || 'Google Drive'}
-                      </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={onOpenDriveFolderInWeb}
+                        disabled={!lumaWorkspaceIds?.rootFolderId}
+                        className="h-9 px-3.5 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] hover:bg-[var(--luma-surface-alt)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-[var(--luma-accent)]" />
+                        <span>Abrir en Drive</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isSyncingDrive}
+                        onClick={async () => {
+                          setDriveErrorMsg(null);
+                          setDriveStatusMsg(null);
+                          try {
+                            await onSyncDriveNow();
+                            setDriveStatusMsg('Sincronización con LUMA en tu Drive completada.');
+                          } catch (err) {
+                            setDriveErrorMsg(
+                              err instanceof Error ? err.message : 'No se pudo sincronizar con Drive.'
+                            );
+                          }
+                        }}
+                        className="h-9 px-3.5 rounded-xl bg-[var(--luma-accent)] text-[var(--luma-on-accent)] text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-95 disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDrive ? 'animate-spin' : ''}`} />
+                        <span>{isSyncingDrive ? 'Sincronizando...' : 'Sincronizar'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDriveErrorMsg(null);
+                          void onPickBooksFromDrive().catch((err) => {
+                            setDriveErrorMsg(
+                              err instanceof Error ? err.message : 'No se pudo abrir Google Picker.'
+                            );
+                          });
+                        }}
+                        className="h-9 px-3.5 rounded-xl bg-[var(--luma-accent-soft)] text-[var(--luma-accent)] text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Elegir libro de Drive</span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={onSignOutDrive}
-                        className="h-9 px-3 rounded-xl border border-red-500/35 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-xs font-semibold inline-flex items-center gap-1.5"
+                        className="h-9 px-3 rounded-xl border border-red-500/35 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-xs font-semibold inline-flex items-center gap-1.5 ml-auto"
                       >
                         <LogOut className="w-3.5 h-3.5" />
-                        <span>Cerrar sesión / Desconectar</span>
+                        <span>Cerrar sesión</span>
                       </button>
                     </div>
                   )}
+
+                  {/* Estructura automática LUMA/ */}
+                  <div className="rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] divide-y divide-[var(--luma-border)]">
+                    <div className="px-3.5 py-2 flex items-center justify-between text-[11px] font-semibold text-[var(--luma-ink-muted)]">
+                      <span>Estructura en Google Drive (/LUMA)</span>
+                      <span>
+                        {lumaWorkspaceIds?.lastSyncedAt
+                          ? `Última sync: ${new Date(lumaWorkspaceIds.lastSyncedAt).toLocaleTimeString('es-ES', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}`
+                          : driveAuth.connected
+                            ? 'Preparando...'
+                            : 'Se crea al iniciar sesión'}
+                      </span>
+                    </div>
+
+                    {[
+                      {
+                        key: 'libros',
+                        name: 'Libros/',
+                        desc: 'EPUB, PDF, DOCX y obras de tu biblioteca',
+                        ready: Boolean(lumaWorkspaceIds?.librosFolderId),
+                        meta:
+                          typeof librosSource?.fileCount === 'number'
+                            ? `${librosSource.fileCount} archivo(s)`
+                            : undefined,
+                        icon: <Folder className="w-4 h-4 text-[var(--luma-accent)] shrink-0" />,
+                      },
+                      {
+                        key: 'cuadernos',
+                        name: 'Cuadernos/',
+                        desc: 'Cuadernos visuales Luma (.luma.json)',
+                        ready: Boolean(lumaWorkspaceIds?.cuadernosFolderId),
+                        meta:
+                          typeof cuadernosSource?.fileCount === 'number'
+                            ? `${cuadernosSource.fileCount} cuaderno(s)`
+                            : undefined,
+                        icon: <PenTool className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />,
+                      },
+                      {
+                        key: 'series',
+                        name: 'series.json',
+                        desc: 'Sagas, agrupación de volúmenes, orden y progreso',
+                        ready: Boolean(lumaWorkspaceIds?.seriesFileId),
+                        icon: <FileJson className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />,
+                      },
+                      {
+                        key: 'config',
+                        name: 'config.json',
+                        desc: 'Tema, tipografía y preferencias de la app',
+                        ready: Boolean(lumaWorkspaceIds?.configFileId),
+                        icon: <Settings className="w-4 h-4 text-[var(--luma-ink-muted)] shrink-0" />,
+                      },
+                    ].map((row) => (
+                      <div key={row.key} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {row.icon}
+                          <div className="min-w-0">
+                            <div className="font-semibold flex items-center gap-2">
+                              <span className="font-mono">{row.name}</span>
+                              {row.meta && (
+                                <span className="text-[10px] font-normal text-[var(--luma-ink-muted)]">
+                                  · {row.meta}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[var(--luma-ink-muted)] truncate">
+                              {row.desc}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={`text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 ${
+                            row.ready
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-[var(--luma-ink-muted)]'
+                          }`}
+                        >
+                          {row.ready ? (
+                            <>
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Lista</span>
+                            </>
+                          ) : (
+                            <span>Pendiente</span>
+                          )}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <p className="text-[11px] text-[var(--luma-ink-muted)] leading-relaxed">
+                    Por privacidad, Luma solo accede a sus propios archivos y a los libros que subas aquí o elijas con «Elegir libro de Drive». Los IDs de estas carpetas se recuerdan automáticamente en todos tus dispositivos.
+                  </p>
 
                   {driveStatusMsg && (
                     <div className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
@@ -577,117 +747,94 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </section>
 
-                {/* Add Folder by Link */}
-                <section className="p-4 rounded-2xl border border-[var(--luma-border)] bg-[var(--luma-bg)] space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-bold flex items-center gap-1.5">
-                      <FolderPlus className="w-4 h-4 text-[var(--luma-accent)]" />
-                      <span>Carpetas vinculadas ({driveSources.length})</span>
+                {/* Migration section for legacy manually-linked Drive folders */}
+                {legacySources.length > 0 && (
+                  <section className="p-4 rounded-2xl border border-amber-500/35 bg-amber-500/5 space-y-3">
+                    <div>
+                      <div className="text-xs font-bold flex items-center gap-1.5">
+                        <FolderInput className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>Fuentes anteriores detectadas ({legacySources.length})</span>
+                      </div>
+                      <p className="text-[11px] text-[var(--luma-ink-muted)] mt-1 leading-relaxed">
+                        Conservamos las carpetas que habías agregado manualmente antes. Puedes mover sus archivos dentro de <strong>LUMA/Libros</strong> y <strong>LUMA/Cuadernos</strong>, o mantenerlas como fuentes adicionales de solo lectura.
+                      </p>
                     </div>
-                    {driveAuth.connected && (
-                      <button
-                        type="button"
-                        onClick={() => void onPickDriveFolder()}
-                        className="h-8 px-2.5 rounded-lg bg-[var(--luma-accent-soft)] text-[var(--luma-accent)] text-xs font-semibold"
-                      >
-                        Abrir Google Picker
-                      </button>
-                    )}
-                  </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={folderLinkInput}
-                      onChange={(e) => setFolderLinkInput(e.target.value)}
-                      placeholder="Pega enlace de carpeta de Drive (folders/ID)"
-                      className="h-10 px-3 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] text-xs outline-none focus:border-[var(--luma-accent)]"
-                    />
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={folderNameInput}
-                        onChange={(e) => setFolderNameInput(e.target.value)}
-                        placeholder="Nombre (opcional)"
-                        className="flex-1 min-w-0 h-10 px-3 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] text-xs outline-none focus:border-[var(--luma-accent)]"
-                      />
-                      <button
-                        type="button"
-                        disabled={driveBusy || !folderLinkInput.trim()}
-                        onClick={async () => {
-                          setDriveBusy(true);
-                          setDriveErrorMsg(null);
-                          try {
-                            await onAddDriveSourceByLink(
-                              folderLinkInput.trim(),
-                              folderNameInput.trim(),
-                              '#2B64F5'
-                            );
-                            setFolderLinkInput('');
-                            setFolderNameInput('');
-                            setDriveStatusMsg('Carpeta validada y añadida a tus Fuentes.');
-                          } catch (err) {
-                            setDriveErrorMsg(
-                              err instanceof Error ? err.message : 'No se pudo validar la carpeta.'
-                            );
-                          } finally {
-                            setDriveBusy(false);
-                          }
-                        }}
-                        className="h-10 px-3.5 rounded-xl bg-[var(--luma-accent)] text-[var(--luma-on-accent)] text-xs font-semibold shrink-0 disabled:opacity-45"
-                      >
-                        Añadir
-                      </button>
-                    </div>
-                  </div>
-
-                  {driveSources.length > 0 && (
                     <div className="divide-y divide-[var(--luma-border)] rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)]">
-                      {driveSources.map((src) => (
-                        <div key={src.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={src.active}
-                              onChange={() => onToggleDriveSourceActive(src.id)}
-                              className="w-4 h-4 accent-[var(--luma-accent)] shrink-0"
-                            />
-                            <span
-                              className="w-2.5 h-2.5 rounded-full shrink-0"
-                              style={{ backgroundColor: src.color }}
-                            />
+                      {legacySources.map((src) => {
+                        const isBusy = migratingSourceId === src.id;
+                        return (
+                          <div key={src.id} className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
                             <div className="min-w-0">
-                              <div className="font-semibold truncate">{src.name}</div>
+                              <div className="font-semibold flex items-center gap-2">
+                                <span className="truncate">{src.name}</span>
+                                {src.isLegacyReadOnly && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--luma-surface-alt)] text-[10px] font-medium text-[var(--luma-ink-muted)] shrink-0">
+                                    Solo lectura
+                                  </span>
+                                )}
+                              </div>
                               <div className="text-[10px] font-mono text-[var(--luma-ink-muted)] truncate">
                                 ID: {src.folderId}
                               </div>
                             </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={!driveAuth.connected || !lumaWorkspaceIds || isBusy}
+                                onClick={async () => {
+                                  setMigratingSourceId(src.id);
+                                  setDriveErrorMsg(null);
+                                  setDriveStatusMsg(null);
+                                  try {
+                                    const res = await onMigrateLegacySource(src.id);
+                                    setDriveStatusMsg(
+                                      `Migración de «${src.name}»: ${res.movedCount} archivo(s) movido(s) a LUMA${
+                                        res.failedCount > 0 ? `, ${res.failedCount} sin permisos para mover` : ''
+                                      }.`
+                                    );
+                                  } catch (err) {
+                                    setDriveErrorMsg(
+                                      err instanceof Error ? err.message : 'No se pudo migrar esta carpeta.'
+                                    );
+                                  } finally {
+                                    setMigratingSourceId(null);
+                                  }
+                                }}
+                                className="h-8 px-2.5 rounded-lg bg-[var(--luma-accent)] text-[var(--luma-on-accent)] text-[11px] font-semibold disabled:opacity-45"
+                              >
+                                {isBusy ? 'Moviendo...' : 'Mover a LUMA'}
+                              </button>
+
+                              {!src.isLegacyReadOnly && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onKeepLegacySourceReadOnly(src.id);
+                                    setDriveStatusMsg(`«${src.name}» se mantuvo como fuente adicional de solo lectura.`);
+                                  }}
+                                  className="h-8 px-2.5 rounded-lg border border-[var(--luma-border)] bg-[var(--luma-bg)] hover:bg-[var(--luma-surface-alt)] text-[11px] font-semibold"
+                                >
+                                  Solo lectura
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => onDeleteDriveSource(src.id)}
+                                title="Quitar de Luma (no borra archivos en Drive)"
+                                className="h-8 w-8 rounded-lg flex items-center justify-center text-[var(--luma-ink-muted)] hover:text-red-500 hover:bg-red-500/10"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => onSetDefaultDriveSource(src.id)}
-                              title="Carpeta de guardado por defecto"
-                              className={`h-8 w-8 rounded-lg flex items-center justify-center ${
-                                src.isDefault ? 'text-amber-500' : 'text-[var(--luma-ink-muted)] hover:bg-[var(--luma-surface-alt)]'
-                              }`}
-                            >
-                              <Star className={`w-3.5 h-3.5 ${src.isDefault ? 'fill-amber-500' : ''}`} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onDeleteDriveSource(src.id)}
-                              title="Quitar carpeta"
-                              className="h-8 w-8 rounded-lg flex items-center justify-center text-[var(--luma-ink-muted)] hover:text-red-500 hover:bg-red-500/10"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
-                  )}
-                </section>
+                  </section>
+                )}
 
                 {/* Auto-Sync Policy & Local Storage Quota */}
                 <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">

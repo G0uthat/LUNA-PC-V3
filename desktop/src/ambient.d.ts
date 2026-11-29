@@ -78,13 +78,20 @@ interface Window {
         setMimeTypes: (m: string) => unknown;
       };
       ViewId: { FOLDERS: unknown; DOCS: unknown };
+      Feature?: { MULTISELECT_ENABLED: unknown };
       PickerBuilder: new () => {
         addView: (v: unknown) => unknown;
+        enableFeature: (f: unknown) => unknown;
         setOAuthToken: (token: string) => unknown;
         setDeveloperKey: (key: string) => unknown;
         setAppId: (id: string) => unknown;
         setTitle: (t: string) => unknown;
-        setCallback: (cb: (data: { action: string; docs?: Array<{ id: string; name: string }> }) => void) => unknown;
+        setCallback: (
+          cb: (data: {
+            action: string;
+            docs?: Array<{ id: string; name: string; mimeType?: string }>;
+          }) => void
+        ) => unknown;
         build: () => { setVisible: (v: boolean) => void };
       };
       Action: { PICKED: string; CANCEL: string };

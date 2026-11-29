@@ -30,7 +30,7 @@ export const LUMA_CORE_CONFIG = {
   /** Límite de dispositivos simultáneos asociados a la misma cuenta */
   maxConnectedDevices: 5,
   /** Nombre por defecto de la carpeta raíz de Luma en Google Drive */
-  defaultCloudFolderName: 'Luma',
+  defaultCloudFolderName: 'LUMA',
   /**
    * Client ID público de Google OAuth (tipo Aplicación Web).
    * Se lee exclusivamente desde la variable de entorno Vite `VITE_GOOGLE_CLIENT_ID`.

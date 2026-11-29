@@ -2,6 +2,19 @@ const { app, BrowserWindow, ipcMain, dialog, shell, screen } = require('electron
 const path = require('path');
 const fs = require('fs');
 
+// Modo portable: si existe portable.flag junto al ejecutable, guardar datos en <carpeta del exe>/data
+const exeDir = path.dirname(process.execPath);
+const portableFlagPath = path.join(exeDir, 'portable.flag');
+if (fs.existsSync(portableFlagPath)) {
+  const portableDataDir = path.join(exeDir, 'data');
+  try {
+    fs.mkdirSync(portableDataDir, { recursive: true });
+  } catch {
+    // Si ya existe o Electron la creará después, continuar
+  }
+  app.setPath('userData', portableDataDir);
+}
+
 const isDev = !app.isPackaged;
 const WORKSPACE_FILE = () => path.join(app.getPath('userData'), 'luma-workspace-v1.json');
 const BOUNDS_FILE = () => path.join(app.getPath('userData'), 'luma-window-bounds.json');

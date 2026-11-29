@@ -3,10 +3,10 @@ import {
   CheckCircle2,
   ChevronRight,
   Cloud,
+  ExternalLink,
   FileImage,
   FileText,
   Folder,
-  FolderPlus,
   LayoutGrid,
   List,
   MoreVertical,
@@ -15,7 +15,6 @@ import {
   RefreshCw,
   Search,
   Settings,
-  Star,
   Trash2,
 } from 'lucide-react';
 import { DriveAuthState, DriveFileCategory, DriveFileItem, DriveSource } from '../drive/driveTypes';
@@ -39,16 +38,12 @@ interface SourcesWorkspaceProps {
   onSelectBrowseSource: (sourceId: string | null) => void;
   onTapDriveFile: (file: DriveFileItem, thumb?: string | null) => void;
   onOpenFileMenu: (file: DriveFileItem) => void;
-  onAddSourceByLink: (linkOrId: string, customName: string, color: string) => Promise<void>;
-  onPickFolderWithGooglePicker?: () => Promise<void>;
-  onToggleSourceActive: (sourceId: string) => void;
-  onSetDefaultSource: (sourceId: string) => void;
-  onDeleteSource: (sourceId: string) => void;
+  onPickBooksFromDrive: () => Promise<void>;
+  onOpenDriveInWeb: () => void;
+  onDeleteLegacySource: (sourceId: string) => void;
   onOpenDriveSettings: () => void;
   onSignInGoogle: () => Promise<void>;
 }
-
-const SOURCE_COLORS = ['#2B64F5', '#C2642B', '#257A5E', '#7C3AED', '#E11D48', '#D97706'];
 
 const TYPE_FILTERS: Array<{ id: 'all' | DriveFileCategory; label: string }> = [
   { id: 'all', label: 'Todos' },
@@ -136,11 +131,9 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
   onSelectBrowseSource,
   onTapDriveFile,
   onOpenFileMenu,
-  onAddSourceByLink,
-  onPickFolderWithGooglePicker,
-  onToggleSourceActive,
-  onSetDefaultSource,
-  onDeleteSource,
+  onPickBooksFromDrive,
+  onOpenDriveInWeb,
+  onDeleteLegacySource,
   onOpenDriveSettings,
   onSignInGoogle,
 }) => {
@@ -149,13 +142,6 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
   const [sortBy, setSortBy] = useState<'date' | 'name' | 'size'>('date');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [visibleLimit, setVisibleLimit] = useState(36);
-
-  const [showAddForm, setShowAddForm] = useState(false);
-  const [folderLink, setFolderLink] = useState('');
-  const [sourceName, setSourceName] = useState('');
-  const [sourceColor, setSourceColor] = useState(SOURCE_COLORS[0]);
-  const [addingError, setAddingError] = useState<string | null>(null);
-  const [addingBusy, setAddingBusy] = useState(false);
 
   // Pull-to-refresh touch tracking for mobile
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -194,23 +180,6 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
       return new Date(b.modifiedTime).getTime() - new Date(a.modifiedTime).getTime();
     });
   }, [activeBrowseSourceId, activeSources, filesBySource, searchQuery, typeFilter, sortBy]);
-
-  const handleAddSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!folderLink.trim()) return;
-    setAddingBusy(true);
-    setAddingError(null);
-    try {
-      await onAddSourceByLink(folderLink.trim(), sourceName.trim(), sourceColor);
-      setFolderLink('');
-      setSourceName('');
-      setShowAddForm(false);
-    } catch (err) {
-      setAddingError(err instanceof Error ? err.message : 'No se pudo agregar la carpeta.');
-    } finally {
-      setAddingBusy(false);
-    }
-  };
 
   const containerPadding =
     viewport.tier === 'compact'
@@ -253,11 +222,11 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
         {/* Header */}
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <h1 className="text-2xl md:text-3xl font-bold tracking-tight">Fuentes de Google Drive</h1>
+            <h1 className="text-2xl md:text-3xl font-bold tracking-tight">LUMA en Google Drive</h1>
             <p className="text-sm text-[var(--luma-ink-muted)] mt-1">
               {auth.connected
-                ? `Conectado como ${auth.email || auth.name || 'tu cuenta Google'} · ${sources.length} ${sources.length === 1 ? 'carpeta' : 'carpetas'}`
-                : 'Conecta tu propio Google Drive sin backend ni servidores externos.'}
+                ? `Conectado como ${auth.email || auth.name || 'tu cuenta Google'} · Estructura automática en /LUMA`
+                : 'Inicia sesión con Google para sincronizar automáticamente tus libros, cuadernos y series.'}
             </p>
           </div>
 
@@ -269,16 +238,28 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
               className="h-11 sm:h-9 px-3.5 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] hover:bg-[var(--luma-surface-alt)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-45"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingSourceId ? 'animate-spin' : ''}`} />
-              <span>Actualizar</span>
+              <span>Sincronizar</span>
             </button>
-            <button
-              type="button"
-              onClick={() => setShowAddForm((v) => !v)}
-              className="h-11 sm:h-9 px-3.5 rounded-xl bg-[var(--luma-accent)] text-[var(--luma-on-accent)] text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-95"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Agregar carpeta</span>
-            </button>
+            {auth.connected && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void onPickBooksFromDrive()}
+                  className="h-11 sm:h-9 px-3.5 rounded-xl bg-[var(--luma-accent)] text-[var(--luma-on-accent)] text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-95"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Elegir libro de Drive</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenDriveInWeb}
+                  className="h-11 sm:h-9 px-3 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] hover:bg-[var(--luma-surface-alt)] text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Abrir en Drive</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={onOpenDriveSettings}
@@ -299,7 +280,7 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
                 <span>Conecta tu cuenta de Google Drive</span>
               </div>
               <p className="text-xs text-[var(--luma-ink-muted)] max-w-xl leading-relaxed">
-                Inicia sesión con tu cuenta de Google para leer carpetas vinculadas, descargar libros con pausa/reanudación y sincronizar tus cuadernos Luma entre dispositivos.
+                Luma creará o reutilizará automáticamente la carpeta <strong>LUMA</strong> (Libros, Cuadernos, series.json y config.json) para sincronizar todos tus dispositivos sin servidores propios.
               </p>
             </div>
             <GoogleSignInAction
@@ -312,105 +293,13 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
           </div>
         )}
 
-        {/* Add Folder Form */}
-        {showAddForm && (
-          <form
-            onSubmit={handleAddSubmit}
-            className="p-4 rounded-2xl border border-[var(--luma-border)] bg-[var(--luma-surface)] space-y-3"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-bold flex items-center gap-1.5">
-                <FolderPlus className="w-4 h-4 text-[var(--luma-accent)]" />
-                <span>Agregar carpeta de Google Drive por enlace</span>
-              </div>
-              {onPickFolderWithGooglePicker && auth.connected && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void onPickFolderWithGooglePicker();
-                  }}
-                  className="h-8 px-3 rounded-lg bg-[var(--luma-accent-soft)] text-[var(--luma-accent)] text-xs font-semibold"
-                >
-                  Elegir con Google Picker
-                </button>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[11px] font-semibold text-[var(--luma-ink-muted)] mb-1">
-                  Enlace o ID de la carpeta de Google Drive
-                </label>
-                <input
-                  type="text"
-                  value={folderLink}
-                  onChange={(e) => setFolderLink(e.target.value)}
-                  placeholder="https://drive.google.com/drive/folders/... o ?usp=sharing"
-                  required
-                  className="w-full h-11 sm:h-9 px-3 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-bg)] text-xs outline-none focus:border-[var(--luma-accent)]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-[var(--luma-ink-muted)] mb-1">
-                  Nombre personalizado (opcional)
-                </label>
-                <input
-                  type="text"
-                  value={sourceName}
-                  onChange={(e) => setSourceName(e.target.value)}
-                  placeholder="Ej. Libros Universidad, Manga, Cuadernos"
-                  className="w-full h-11 sm:h-9 px-3 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-bg)] text-xs outline-none focus:border-[var(--luma-accent)]"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-[var(--luma-ink-muted)] mr-1">Color:</span>
-                {SOURCE_COLORS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => setSourceColor(c)}
-                    className={`w-6 h-6 rounded-full ${
-                      sourceColor === c ? 'ring-2 ring-offset-2 ring-[var(--luma-ink)]' : ''
-                    }`}
-                    style={{ backgroundColor: c }}
-                  />
-                ))}
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowAddForm(false)}
-                  className="h-10 sm:h-8 px-3 rounded-lg border border-[var(--luma-border)] text-xs font-medium"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={addingBusy}
-                  className="h-10 sm:h-8 px-4 rounded-lg bg-[var(--luma-accent)] text-[var(--luma-on-accent)] text-xs font-semibold disabled:opacity-50"
-                >
-                  {addingBusy ? 'Validando carpeta...' : 'Validar y agregar'}
-                </button>
-              </div>
-            </div>
-
-            {addingError && (
-              <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-400">
-                {addingError}
-              </div>
-            )}
-          </form>
-        )}
-
-        {/* Sources Cards Strip */}
+        {/* Managed & Legacy Sources Cards Strip */}
         {sources.length > 0 && (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {sources.map((src) => {
               const selected = activeBrowseSourceId === src.id;
               const isLoading = loadingSourceId === src.id;
+              const isLegacy = !src.managedRole;
               return (
                 <div
                   key={src.id}
@@ -419,24 +308,31 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
                     selected
                       ? 'border-[var(--luma-accent)] bg-[var(--luma-accent-soft)]/50'
                       : 'border-[var(--luma-border)] bg-[var(--luma-surface)] hover:border-[var(--luma-accent)]/50'
-                  } ${src.active ? '' : 'opacity-60'}`}
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <span
-                        className="w-3.5 h-3.5 rounded-full shrink-0"
-                        style={{ backgroundColor: src.color }}
-                      />
+                      {src.managedRole === 'cuadernos' ? (
+                        <PenTool className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      ) : (
+                        <Folder className="w-4 h-4 text-[var(--luma-accent)] shrink-0" />
+                      )}
                       <div className="min-w-0">
                         <div className="text-xs font-bold truncate flex items-center gap-1.5">
                           <span className="truncate">{src.name}</span>
-                          {src.isDefault && (
-                            <Star className="w-3 h-3 text-amber-500 fill-amber-500 shrink-0" />
+                          {isLegacy && (
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--luma-surface-alt)] text-[10px] font-medium text-[var(--luma-ink-muted)] shrink-0">
+                              {src.isLegacyReadOnly ? 'Solo lectura' : 'Anterior'}
+                            </span>
                           )}
                         </div>
                         <div className="text-[11px] text-[var(--luma-ink-muted)] truncate">
                           {src.fileCount ?? (filesBySource[src.id]?.length ?? 0)} elementos
-                          {src.isDefault ? ' · Guardado por defecto' : ''}
+                          {src.managedRole === 'libros'
+                            ? ' · Biblioteca'
+                            : src.managedRole === 'cuadernos'
+                              ? ' · Cuadernos'
+                              : ''}
                         </div>
                       </div>
                     </div>
@@ -453,40 +349,25 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onSetDefaultSource(src.id)}
-                        title="Marcar como carpeta de guardado por defecto"
-                        className={`h-8 w-8 rounded-lg flex items-center justify-center hover:bg-[var(--luma-surface-alt)] ${
-                          src.isDefault ? 'text-amber-500' : 'text-[var(--luma-ink-muted)]'
-                        }`}
-                      >
-                        <Star className={`w-3.5 h-3.5 ${src.isDefault ? 'fill-amber-500' : ''}`} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteSource(src.id)}
-                        title="Quitar fuente de Luma (no borra archivos en Drive)"
-                        className="h-8 w-8 rounded-lg flex items-center justify-center text-[var(--luma-ink-muted)] hover:text-red-500 hover:bg-red-500/10"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {isLegacy && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteLegacySource(src.id)}
+                          title="Quitar fuente anterior de Luma (no borra archivos en Drive)"
+                          className="h-8 w-8 rounded-lg flex items-center justify-center text-[var(--luma-ink-muted)] hover:text-red-500 hover:bg-red-500/10"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  <div
-                    className="flex items-center justify-between pt-1.5 border-t border-[var(--luma-border)]/70 text-[11px]"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <label className="flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={src.active}
-                        onChange={() => onToggleSourceActive(src.id)}
-                        className="w-3.5 h-3.5 accent-[var(--luma-accent)]"
-                      />
-                      <span>Activa en Inicio</span>
-                    </label>
+                  <div className="flex items-center justify-between pt-1.5 border-t border-[var(--luma-border)]/70 text-[11px]">
+                    <span className="text-[var(--luma-ink-muted)]">
+                      {src.managedRole
+                        ? 'Carpeta automática LUMA'
+                        : 'Carpeta adicional (migrar en Ajustes)'}
+                    </span>
                     {src.errorMessage ? (
                       <span className="text-red-500 truncate max-w-[160px]">{src.errorMessage}</span>
                     ) : (
@@ -615,12 +496,12 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
           <div className="py-12 px-6 text-center rounded-2xl border border-dashed border-[var(--luma-border)] bg-[var(--luma-surface)] space-y-2">
             <Cloud className="w-8 h-8 mx-auto text-[var(--luma-ink-muted)] opacity-60" />
             <p className="text-sm font-semibold">
-              {sources.length === 0
-                ? 'Todavía no has agregado carpetas de Google Drive'
+              {!auth.connected
+                ? 'Inicia sesión para ver tu espacio LUMA en Google Drive'
                 : 'No hay archivos que coincidan con este filtro'}
             </p>
             <p className="text-xs text-[var(--luma-ink-muted)] max-w-md mx-auto">
-              Pega el enlace de cualquier carpeta de Drive con PDFs, DOCX, imágenes o cuadernos Luma y aparecerán aquí con vista previa.
+              Los libros que importes o elijas con «Elegir libro de Drive» aparecen en LUMA/Libros y tus cuadernos se guardan en LUMA/Cuadernos.
             </p>
           </div>
         ) : viewMode === 'grid' ? (
