@@ -37,7 +37,7 @@ jobs:
           name: luna-pc-windows-exe
           path: |
             desktop/release/*.exe
-          if-no-files-found: fail
+          if-no-files-found: error
 
       - name: Publicar Release (solo con tag)
         if: startsWith(github.ref, 'refs/tags/')
