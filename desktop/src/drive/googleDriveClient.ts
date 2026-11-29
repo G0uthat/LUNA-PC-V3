@@ -904,7 +904,8 @@ export async function uploadFileResumable(params: {
   // Step 2: Upload bytes in 512KB chunks (multiple of 256KB as required by Google Drive resumable API)
   const CHUNK_SIZE = 512 * 1024;
   let offset = 0;
-  let finalMeta: { id: string; modifiedTime?: string; size?: string } | null = null;
+  type UploadedMeta = { id: string; modifiedTime?: string; size?: string; webViewLink?: string };
+  let finalMeta: UploadedMeta | null = null;
 
   if (blob.size === 0) {
     const emptyRes = await fetch(uploadUrl, {
@@ -913,7 +914,7 @@ export async function uploadFileResumable(params: {
       body: blob,
     });
     if (!emptyRes.ok) throw new Error(`${emptyRes.status} ${emptyRes.statusText}`);
-    finalMeta = (await emptyRes.json()) as { id: string; modifiedTime?: string; size?: string };
+    finalMeta = (await emptyRes.json()) as UploadedMeta;
     params.onProgress?.(100);
   } else {
     while (offset < blob.size) {
@@ -937,12 +938,7 @@ export async function uploadFileResumable(params: {
         const errText = await putRes.text().catch(() => '');
         throw new Error(`${putRes.status} ${errText || putRes.statusText}`);
       }
-      finalMeta = (await putRes.json()) as {
-        id: string;
-        modifiedTime?: string;
-        size?: string;
-        webViewLink?: string;
-      };
+      finalMeta = (await putRes.json()) as UploadedMeta;
       offset = blob.size;
       params.onProgress?.(100);
     }
