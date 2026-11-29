@@ -84,25 +84,32 @@ export const GoogleSignInAction: React.FC<GoogleSignInActionProps> = ({
     }
   };
 
+  const isElectronNativeOAuth = Boolean(window.lumaDesktop?.oauthGoogle);
   const missingClientIdNotice = !clientId ? UNAVAILABLE_LOGIN_MESSAGE : null;
-  const displayError = authError || missingClientIdNotice || (!gisReady ? gisError : null);
-  const isDisabled = gisLoading || !gisReady || busy;
+  const displayError =
+    authError || missingClientIdNotice || (!isElectronNativeOAuth && !gisReady ? gisError : null);
+  const isDisabled = isElectronNativeOAuth ? busy : gisLoading || !gisReady || busy;
+  const isLoadingVisual = isElectronNativeOAuth ? busy : gisLoading || busy;
 
   return (
     <div className={`space-y-2.5 ${fullWidth ? 'w-full' : 'w-full sm:w-auto flex flex-col items-start'}`}>
       <button
         type="button"
         disabled={isDisabled}
-        aria-busy={gisLoading || busy}
+        aria-busy={isLoadingVisual}
         onClick={() => void handleClick()}
         className={`${fullWidth ? 'w-full' : 'w-full sm:w-auto'} ${
           compact ? 'h-10 px-4 text-xs' : 'h-12 px-5 text-sm'
         } rounded-2xl bg-[var(--luma-accent)] text-[var(--luma-on-accent)] hover:opacity-95 font-semibold inline-flex items-center justify-center gap-3 shadow-md transition-opacity luma-press disabled:opacity-60 disabled:cursor-not-allowed`}
       >
-        {gisLoading || busy ? (
+        {isLoadingVisual ? (
           <>
             <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-            <span>{gisLoading ? 'Cargando Google...' : 'Conectando con Google...'}</span>
+            <span>
+              {!isElectronNativeOAuth && gisLoading
+                ? 'Cargando Google...'
+                : 'Conectando con Google...'}
+            </span>
           </>
         ) : (
           <>

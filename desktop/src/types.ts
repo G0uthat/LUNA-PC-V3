@@ -603,6 +603,16 @@ export interface LumaDesktopBridge {
     encoding: 'base64' | 'utf8';
   }) => Promise<{ saved: boolean; filePath?: string }>;
   openExternal: (url: string) => Promise<boolean>;
+  oauthGoogle?: (payload: {
+    clientId: string;
+    scope: string;
+  }) => Promise<{ accessToken: string; expiresIn: number }>;
+  openDrivePicker?: (payload: {
+    accessToken: string;
+    mode: 'books' | 'folder';
+    appId?: string;
+    apiKey?: string;
+  }) => Promise<Array<{ id: string; name: string; mimeType?: string }>>;
 }
 
 declare global {

@@ -25,6 +25,8 @@ jobs:
         run: npm ci
 
       - name: Compilar Setup unificado (.exe Completa / Portable)
+        env:
+          VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
         run: npm run dist:win
 
       - name: Listar resultado

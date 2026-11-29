@@ -17,4 +17,6 @@ contextBridge.exposeInMainWorld('lumaDesktop', {
   pickFiles: (mode) => ipcRenderer.invoke('luma:pick-files', mode),
   saveExport: (payload) => ipcRenderer.invoke('luma:save-export', payload),
   openExternal: (url) => ipcRenderer.invoke('luma:open-external', url),
+  oauthGoogle: (payload) => ipcRenderer.invoke('luma:oauth-google', payload),
+  openDrivePicker: (payload) => ipcRenderer.invoke('luma:open-drive-picker', payload),
 });

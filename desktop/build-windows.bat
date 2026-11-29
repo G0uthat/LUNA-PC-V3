@@ -11,6 +11,12 @@ if %errorlevel% neq 0 (
   pause
   exit /b 1
 )
+if not exist ".env" if "%VITE_GOOGLE_CLIENT_ID%"=="" (
+  echo [AVISO] No se encontro desktop\.env ni la variable VITE_GOOGLE_CLIENT_ID.
+  echo         El .exe funcionara sin conexion, pero el inicio de sesion con Google
+  echo         se mostrara no disponible hasta compilar con VITE_GOOGLE_CLIENT_ID en .env.
+  echo.
+)
 echo [1/2] Instalando dependencias...
 call npm install
 if %errorlevel% neq 0 pause & exit /b 1

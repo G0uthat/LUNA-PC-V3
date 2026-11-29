@@ -275,6 +275,36 @@ export async function signInWithGoogleDrive(
     throw new Error(UNAVAILABLE_LOGIN_MESSAGE);
   }
 
+  // En la app de escritorio (.exe), el origen interno es file://; usamos el navegador del sistema + loopback localhost.
+  if (typeof window !== 'undefined' && window.lumaDesktop?.oauthGoogle) {
+    if (options?.silent) {
+      throw new Error('401 unauthenticated');
+    }
+    try {
+      const result = await window.lumaDesktop.oauthGoogle({
+        clientId,
+        scope: GOOGLE_OAUTH_SCOPES,
+      });
+      const expiresIn = result.expiresIn ?? 3500;
+      inMemoryAccessToken = result.accessToken;
+      inMemoryTokenExpiresAt = Date.now() + expiresIn * 1000;
+      await fetchGoogleUserInfo(result.accessToken);
+      scheduleSilentRefresh(expiresIn);
+      emitAuthState();
+      return getDriveAuthState();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const colonIdx = msg.indexOf(':');
+      if (colonIdx > 0 && /^[a-z_]+$/i.test(msg.slice(0, colonIdx).trim())) {
+        throw mapGisCallbackError(msg.slice(0, colonIdx).trim(), msg.slice(colonIdx + 1).trim());
+      }
+      if (/^[a-z_]+$/i.test(msg.trim())) {
+        throw mapGisCallbackError(msg.trim());
+      }
+      throw err instanceof Error ? err : new Error(msg || 'No se pudo completar el acceso con Google.');
+    }
+  }
+
   await loadGoogleGsiScript();
 
   const oauth2 = window.google?.accounts?.oauth2;
@@ -352,6 +382,18 @@ export async function pickDriveFolderWithGooglePicker(
   if (!token) {
     throw new Error('Inicia sesión con Google antes de abrir el selector de carpetas.');
   }
+
+  const appId = extractGoogleAppIdFromClientId(LUMA_CORE_CONFIG.publicGoogleClientId);
+  if (typeof window !== 'undefined' && window.lumaDesktop?.openDrivePicker) {
+    const docs = await window.lumaDesktop.openDrivePicker({
+      accessToken: token,
+      mode: 'folder',
+      appId: appId ?? undefined,
+      apiKey: apiKey?.trim() || undefined,
+    });
+    return docs[0] ? { id: docs[0].id, name: docs[0].name } : null;
+  }
+
   if (!window.gapi) {
     throw new Error('Google Picker aún no está listo. Intenta de nuevo en unos segundos.');
   }
@@ -398,6 +440,17 @@ export async function pickDriveBookFilesWithGooglePicker(
   if (!token) {
     throw new Error('Inicia sesión con Google antes de importar archivos desde Drive.');
   }
+
+  const appId = extractGoogleAppIdFromClientId(LUMA_CORE_CONFIG.publicGoogleClientId);
+  if (typeof window !== 'undefined' && window.lumaDesktop?.openDrivePicker) {
+    return window.lumaDesktop.openDrivePicker({
+      accessToken: token,
+      mode: 'books',
+      appId: appId ?? undefined,
+      apiKey: apiKey?.trim() || undefined,
+    });
+  }
+
   if (!window.gapi) {
     throw new Error('Google Picker aún no está disponible. Verifica tu conexión o bloqueadores.');
   }

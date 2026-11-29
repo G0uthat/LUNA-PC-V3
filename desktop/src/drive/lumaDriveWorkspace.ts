@@ -391,31 +391,28 @@ export async function syncSeriesJsonWithDrive(params: {
   mergedPlaylists: SagaPlaylist[];
   progressPatches: Map<string, { progressPercent: number; currentUnit: number; lastOpenedAt: number }>;
 }> {
-  const res = await downloadDriveFileJson<LumaSeriesJsonDocument>(params.ids.seriesFileId);
+  const remote = await downloadDriveFileJson<LumaSeriesJsonDocument>(params.ids.seriesFileId);
   const progressPatches = new Map<
     string,
     { progressPercent: number; currentUnit: number; lastOpenedAt: number }
   >();
 
-  // Only initialize if the file in Drive is literally empty (0 bytes); never overwrite existing non-empty files!
-  if (res.status === 'empty') {
-    const payload = buildInitialSeriesPayload(params.localPlaylists, params.localDocuments);
-    await uploadFileResumable({
-      parentFolderId: params.ids.rootFolderId,
-      fileName: 'series.json',
-      mimeType: 'application/json',
-      content: JSON.stringify(payload, null, 2),
-      existingFileId: params.ids.seriesFileId,
-    });
+  if (!remote || !Array.isArray(remote.series)) {
+    // Solo inicializar si el archivo en Drive está literalmente vacío (0 bytes); nunca reemplazar si ya tiene contenido o hubo fallo de lectura.
+    const meta = await getDriveFileMetadata(params.ids.seriesFileId);
+    if (meta && meta.size === 0) {
+      const payload = buildInitialSeriesPayload(params.localPlaylists, params.localDocuments);
+      await uploadFileResumable({
+        parentFolderId: params.ids.rootFolderId,
+        fileName: 'series.json',
+        mimeType: 'application/json',
+        content: JSON.stringify(payload, null, 2),
+        existingFileId: params.ids.seriesFileId,
+      });
+    }
     return { mergedPlaylists: params.localPlaylists, progressPatches };
   }
 
-  if (res.status !== 'ok' || !res.data || !Array.isArray(res.data.series)) {
-    // Existing non-empty file has custom/unknown JSON: preserve it untouched.
-    return { mergedPlaylists: params.localPlaylists, progressPatches };
-  }
-
-  const remote = res.data;
   const remoteProgressList = Array.isArray(remote.bookProgress) ? remote.bookProgress : [];
   let shouldUpload = false;
 
@@ -503,7 +500,10 @@ export async function syncSeriesJsonWithDrive(params: {
       });
     } else {
       const unionDocIds = Array.from(new Set([...existing.documentIds, ...resolvedDocIds]));
-      if (unionDocIds.length !== resolvedDocIds.length || existing.documentIds.some((id) => !resolvedDocIds.includes(id))) {
+      if (
+        unionDocIds.length !== resolvedDocIds.length ||
+        existing.documentIds.some((id) => !resolvedDocIds.includes(id))
+      ) {
         shouldUpload = true;
       }
       playlistMap.set(remotePl.id, {
@@ -585,28 +585,24 @@ export async function syncConfigJsonWithDrive(params: {
   localPrefs: WorkspacePreferences;
   displayName?: string;
 }): Promise<{ remotePrefsPatch: Partial<WorkspacePreferences> | null }> {
-  const res = await downloadDriveFileJson<LumaConfigJsonDocument>(params.ids.configFileId);
+  const remote = await downloadDriveFileJson<LumaConfigJsonDocument>(params.ids.configFileId);
   const localTs = getLocalPrefsUpdatedAt();
 
-  // Only write if the existing file is literally 0 bytes empty
-  if (res.status === 'empty') {
-    const payload = buildInitialConfigPayload(params.localPrefs, params.displayName);
-    await uploadFileResumable({
-      parentFolderId: params.ids.rootFolderId,
-      fileName: 'config.json',
-      mimeType: 'application/json',
-      content: JSON.stringify(payload, null, 2),
-      existingFileId: params.ids.configFileId,
-    });
+  if (!remote || typeof remote.prefs !== 'object') {
+    const meta = await getDriveFileMetadata(params.ids.configFileId);
+    if (meta && meta.size === 0) {
+      const payload = buildInitialConfigPayload(params.localPrefs, params.displayName);
+      await uploadFileResumable({
+        parentFolderId: params.ids.rootFolderId,
+        fileName: 'config.json',
+        mimeType: 'application/json',
+        content: JSON.stringify(payload, null, 2),
+        existingFileId: params.ids.configFileId,
+      });
+    }
     return { remotePrefsPatch: null };
   }
 
-  if (res.status !== 'ok' || !res.data || typeof res.data.prefs !== 'object') {
-    // Non-empty unrecognized JSON: never overwrite existing file!
-    return { remotePrefsPatch: null };
-  }
-
-  const remote = res.data;
   const remoteTs = Number(remote.prefsUpdatedAt ?? 0) || Date.parse(remote.updatedAt || '') || 0;
   if (localTs === 0 || remoteTs > localTs + 2000) {
     markLocalPrefsUpdated(remoteTs || Date.now());

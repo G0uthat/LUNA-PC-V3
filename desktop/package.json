@@ -51,6 +51,14 @@
       "electron/**/*",
       "package.json"
     ],
+    "protocols": [
+      {
+        "name": "Luma",
+        "schemes": [
+          "luma"
+        ]
+      }
+    ],
     "win": {
       "target": [
         {
