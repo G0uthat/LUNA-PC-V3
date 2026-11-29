@@ -210,6 +210,7 @@ function mapGisCallbackError(codeOrType: string, description?: string): Error {
     code === 'unauthorized_client' ||
     code === 'origin_mismatch' ||
     code === 'redirect_uri_mismatch' ||
+    code === 'invalid_request' ||
     combined.includes('invalid_client') ||
     combined.includes('origin')
   ) {

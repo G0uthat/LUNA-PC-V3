@@ -111,6 +111,20 @@ function createWindow() {
   });
   mainWindow.on('close', () => saveWindowBounds(mainWindow));
 
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    if (typeof navigationUrl === 'string' && navigationUrl.startsWith('luma://')) {
+      event.preventDefault();
+      void handleLumaProtocolUrl(navigationUrl);
+    }
+  });
+
+  mainWindow.webContents.on('will-redirect', (event, redirectUrl) => {
+    if (typeof redirectUrl === 'string' && redirectUrl.startsWith('luma://')) {
+      event.preventDefault();
+      void handleLumaProtocolUrl(redirectUrl);
+    }
+  });
+
   if (isDev && process.env.VITE_DEV_SERVER_URL) {
     mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
   } else if (isDev) {
@@ -387,7 +401,11 @@ async function handleLumaProtocolUrl(rawUrl) {
   } catch {
     return;
   }
-  if (parsed.protocol !== 'luma:' || (parsed.hostname !== 'auth' && parsed.pathname !== '/auth')) {
+  const routeTarget = (parsed.hostname || parsed.pathname.replace(/^\/+/, '')).toLowerCase();
+  if (
+    parsed.protocol !== 'luma:' ||
+    (routeTarget !== 'auth' && routeTarget !== 'callback' && routeTarget !== 'oauth')
+  ) {
     return;
   }
 
