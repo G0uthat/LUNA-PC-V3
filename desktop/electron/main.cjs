@@ -21,6 +21,40 @@ const isDev = !app.isPackaged;
 const WORKSPACE_FILE = () => path.join(app.getPath('userData'), 'luma-workspace-v1.json');
 const BOUNDS_FILE = () => path.join(app.getPath('userData'), 'luma-window-bounds.json');
 
+function getRuntimeEnvValue(key) {
+  const fromProcess = (process.env[key] || '').trim();
+  if (fromProcess) return fromProcess;
+
+  const candidateFiles = [
+    path.join(exeDir, '.env'),
+    path.join(exeDir, '.env.txt'),
+    path.join(app.getPath('userData'), '.env'),
+    path.join(app.getPath('userData'), '.env.txt'),
+    ...(isDev ? [path.join(__dirname, '..', '.env'), path.join(__dirname, '..', '..', '.env')] : []),
+  ];
+  for (const filePath of candidateFiles) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const content = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+      const lines = content.split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eqIdx = line.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const k = line.slice(0, eqIdx).trim();
+        if (k !== key) continue;
+        const rawVal = line.slice(eqIdx + 1).trim();
+        const unquoted = rawVal.replace(/^(['"])(.*)\1$/, '$2').trim();
+        if (unquoted) return unquoted;
+      }
+    } catch {
+      // ignore unreadable .env file
+    }
+  }
+  return '';
+}
+
 let mainWindow = null;
 let pendingProtocolAuth = null;
 
@@ -455,12 +489,21 @@ async function handleLumaProtocolUrl(rawUrl) {
   active.fail(new Error('El callback luma://auth no incluyó token ni código de autorización.'));
 }
 
+ipcMain.handle('luma:get-oauth-client-id', () => {
+  return (
+    getRuntimeEnvValue('VITE_GOOGLE_CLIENT_ID') ||
+    getRuntimeEnvValue('GOOGLE_DESKTOP_CLIENT_ID') ||
+    ''
+  );
+});
+
 // Native Google OAuth via system browser + luma://auth handler & official Desktop loopback (127.0.0.1 + PKCE)
 ipcMain.handle('luma:oauth-google', async (_event, payload) => {
   const clientId =
     (typeof payload?.clientId === 'string' ? payload.clientId.trim() : '') ||
-    (process.env.GOOGLE_DESKTOP_CLIENT_ID || '').trim();
-  const clientSecret = (process.env.GOOGLE_DESKTOP_CLIENT_SECRET || '').trim();
+    getRuntimeEnvValue('VITE_GOOGLE_CLIENT_ID') ||
+    getRuntimeEnvValue('GOOGLE_DESKTOP_CLIENT_ID');
+  const clientSecret = getRuntimeEnvValue('GOOGLE_DESKTOP_CLIENT_SECRET');
   const scope = typeof payload?.scope === 'string' ? payload.scope.trim() : '';
   if (!clientId || !scope) {
     throw new Error('Falta VITE_GOOGLE_CLIENT_ID al compilar el ejecutable.');
@@ -513,6 +556,11 @@ ipcMain.handle('luma:oauth-google', async (_event, payload) => {
       if (useDesktopPkce) {
         const server = http.createServer(async (req, res) => {
           const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+          if (reqUrl.pathname === '/favicon.ico') {
+            res.writeHead(204);
+            res.end();
+            return;
+          }
           const reqState = reqUrl.searchParams.get('state') || '';
           const reqErr = reqUrl.searchParams.get('error') || '';
           const reqErrDesc = reqUrl.searchParams.get('error_description') || '';

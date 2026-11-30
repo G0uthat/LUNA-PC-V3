@@ -3,11 +3,14 @@
   "private": true,
   "version": "1.0.0",
   "scripts": {
-    "dev": "npm --prefix desktop run dev:web",
-    "build": "npm --prefix desktop run build",
+    "dev": "node scripts/run-with-env.mjs dev:web",
+    "build": "node scripts/run-with-env.mjs build",
     "lint": "npm --prefix desktop run lint",
-    "start": "npm --prefix desktop run preview",
-    "electron": "npm --prefix desktop run dev:electron",
-    "dist:win": "npm --prefix desktop run dist:win"
+    "start": "node scripts/run-with-env.mjs preview",
+    "electron": "node scripts/run-with-env.mjs dev:electron",
+    "dist:win": "node scripts/run-with-env.mjs dist:win"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10"
   }
 }

@@ -35,16 +35,48 @@ export const GoogleSignInAction: React.FC<GoogleSignInActionProps> = ({
     typeof navigator === 'undefined' ? true : navigator.onLine
   );
 
-  const clientId = LUMA_CORE_CONFIG.publicGoogleClientId.trim();
+  const buildClientId = LUMA_CORE_CONFIG.publicGoogleClientId.trim();
+  const [runtimeClientId, setRuntimeClientId] = useState<string>(buildClientId);
+  const [resolvedElectronEnv, setResolvedElectronEnv] = useState<boolean>(
+    () => Boolean(buildClientId) || !window.lumaDesktop?.getOAuthClientId
+  );
 
   useEffect(() => {
-    if (!clientId && !hasLoggedMissingClientId) {
+    if (buildClientId) {
+      setRuntimeClientId(buildClientId);
+      setResolvedElectronEnv(true);
+      return;
+    }
+    if (!window.lumaDesktop?.getOAuthClientId) {
+      setResolvedElectronEnv(true);
+      return;
+    }
+    let cancelled = false;
+    window.lumaDesktop
+      .getOAuthClientId()
+      .then((id) => {
+        if (cancelled) return;
+        setRuntimeClientId((id || '').trim());
+        setResolvedElectronEnv(true);
+      })
+      .catch(() => {
+        if (!cancelled) setResolvedElectronEnv(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [buildClientId]);
+
+  const clientId = runtimeClientId;
+
+  useEffect(() => {
+    if (resolvedElectronEnv && !clientId && !hasLoggedMissingClientId) {
       hasLoggedMissingClientId = true;
       console.error(
         '[Luma Auth] Falta la variable de entorno import.meta.env.VITE_GOOGLE_CLIENT_ID. Configúrala para habilitar el inicio de sesión con Google.'
       );
     }
-  }, [clientId]);
+  }, [clientId, resolvedElectronEnv]);
 
   useEffect(() => {
     const onUp = () => setIsOnline(true);
@@ -85,10 +117,12 @@ export const GoogleSignInAction: React.FC<GoogleSignInActionProps> = ({
   };
 
   const isElectronNativeOAuth = Boolean(window.lumaDesktop?.oauthGoogle);
-  const missingClientIdNotice = !clientId ? UNAVAILABLE_LOGIN_MESSAGE : null;
+  const missingClientIdNotice = resolvedElectronEnv && !clientId ? UNAVAILABLE_LOGIN_MESSAGE : null;
   const displayError =
     authError || missingClientIdNotice || (!isElectronNativeOAuth && !gisReady ? gisError : null);
-  const isDisabled = isElectronNativeOAuth ? busy : gisLoading || !gisReady || busy;
+  const isDisabled = isElectronNativeOAuth
+    ? busy || !resolvedElectronEnv
+    : gisLoading || !gisReady || busy;
   const isLoadingVisual = isElectronNativeOAuth ? busy : gisLoading || busy;
 
   return (

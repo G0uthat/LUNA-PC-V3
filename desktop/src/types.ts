@@ -603,6 +603,7 @@ export interface LumaDesktopBridge {
     encoding: 'base64' | 'utf8';
   }) => Promise<{ saved: boolean; filePath?: string }>;
   openExternal: (url: string) => Promise<boolean>;
+  getOAuthClientId?: () => Promise<string>;
   oauthGoogle?: (payload: {
     clientId: string;
     scope: string;

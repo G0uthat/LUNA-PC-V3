@@ -261,6 +261,15 @@ async function fetchGoogleUserInfo(token: string): Promise<void> {
   }
 }
 
+async function resolveEffectiveGoogleClientId(): Promise<string> {
+  const buildId = LUMA_CORE_CONFIG.publicGoogleClientId.trim();
+  if (buildId) return buildId;
+  if (typeof window !== 'undefined' && window.lumaDesktop?.getOAuthClientId) {
+    return (await window.lumaDesktop.getOAuthClientId()).trim();
+  }
+  return '';
+}
+
 export async function signInWithGoogleDrive(
   options?: { silent?: boolean }
 ): Promise<DriveAuthState> {
@@ -268,7 +277,7 @@ export async function signInWithGoogleDrive(
     throw new Error('Sin conexión a internet. Revisa tu red e inténtalo de nuevo.');
   }
 
-  const clientId = LUMA_CORE_CONFIG.publicGoogleClientId.trim();
+  const clientId = await resolveEffectiveGoogleClientId();
   if (!clientId) {
     console.error(
       '[Luma Auth] Falta la variable de entorno import.meta.env.VITE_GOOGLE_CLIENT_ID. Configúrala para habilitar el inicio de sesión con Google.'
@@ -384,7 +393,8 @@ export async function pickDriveFolderWithGooglePicker(
     throw new Error('Inicia sesión con Google antes de abrir el selector de carpetas.');
   }
 
-  const appId = extractGoogleAppIdFromClientId(LUMA_CORE_CONFIG.publicGoogleClientId);
+  const effectiveClientId = await resolveEffectiveGoogleClientId();
+  const appId = extractGoogleAppIdFromClientId(effectiveClientId);
   if (typeof window !== 'undefined' && window.lumaDesktop?.openDrivePicker) {
     const docs = await window.lumaDesktop.openDrivePicker({
       accessToken: token,
@@ -417,7 +427,6 @@ export async function pickDriveFolderWithGooglePicker(
     const builder = new pickerNs.PickerBuilder();
     builder.addView(view);
     builder.setOAuthToken(token);
-    const appId = extractGoogleAppIdFromClientId(LUMA_CORE_CONFIG.publicGoogleClientId);
     if (appId) builder.setAppId(appId);
     if (apiKey?.trim()) {
       builder.setDeveloperKey(apiKey.trim());
@@ -442,7 +451,8 @@ export async function pickDriveBookFilesWithGooglePicker(
     throw new Error('Inicia sesión con Google antes de importar archivos desde Drive.');
   }
 
-  const appId = extractGoogleAppIdFromClientId(LUMA_CORE_CONFIG.publicGoogleClientId);
+  const effectiveClientId = await resolveEffectiveGoogleClientId();
+  const appId = extractGoogleAppIdFromClientId(effectiveClientId);
   if (typeof window !== 'undefined' && window.lumaDesktop?.openDrivePicker) {
     return window.lumaDesktop.openDrivePicker({
       accessToken: token,
