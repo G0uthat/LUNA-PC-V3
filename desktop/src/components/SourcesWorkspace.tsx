@@ -22,6 +22,7 @@ import { formatBytes } from '../drive/driveCache';
 import { getOrRenderDriveThumbnail } from '../drive/pdfThumbnailer';
 import { ViewportProfile } from '../hooks/useViewportProfile';
 import { GoogleSignInAction } from '../core';
+import { LottieAnimationView } from './LottieAnimationView';
 
 interface SourcesWorkspaceProps {
   viewport: ViewportProfile;
@@ -491,19 +492,43 @@ export const SourcesWorkspace: React.FC<SourcesWorkspaceProps> = ({
           </div>
         </div>
 
+        {/* Active Drive Library Loading Banner */}
+        {Boolean(loadingSourceId) && combinedFiles.length > 0 && (
+          <div className="rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] px-4 py-2.5">
+            <LottieAnimationView
+              preset="library_loading"
+              size={44}
+              label="Cargando biblioteca de Google Drive..."
+              caption="Indexando carpetas, portadas y archivos disponibles."
+            />
+          </div>
+        )}
+
         {/* File Listing (Grid or List) */}
         {combinedFiles.length === 0 ? (
-          <div className="py-12 px-6 text-center rounded-2xl border border-dashed border-[var(--luma-border)] bg-[var(--luma-surface)] space-y-2">
-            <Cloud className="w-8 h-8 mx-auto text-[var(--luma-ink-muted)] opacity-60" />
-            <p className="text-sm font-semibold">
-              {!auth.connected
-                ? 'Inicia sesión para ver tu espacio LUMA en Google Drive'
-                : 'No hay archivos que coincidan con este filtro'}
-            </p>
-            <p className="text-xs text-[var(--luma-ink-muted)] max-w-md mx-auto">
-              Los libros que importes o elijas con «Elegir libro de Drive» aparecen en LUMA/Libros y tus cuadernos se guardan en LUMA/Cuadernos.
-            </p>
-          </div>
+          Boolean(loadingSourceId) ? (
+            <div className="py-12 px-6 rounded-2xl border border-[var(--luma-border)] bg-[var(--luma-surface)] flex items-center justify-center">
+              <LottieAnimationView
+                preset="library_loading"
+                size={90}
+                layout="stacked"
+                label="Cargando fuentes de Google Drive..."
+                caption="Leyendo carpetas LUMA/Libros y LUMA/Cuadernos."
+              />
+            </div>
+          ) : (
+            <div className="py-12 px-6 text-center rounded-2xl border border-dashed border-[var(--luma-border)] bg-[var(--luma-surface)] space-y-2">
+              <Cloud className="w-8 h-8 mx-auto text-[var(--luma-ink-muted)] opacity-60" />
+              <p className="text-sm font-semibold">
+                {!auth.connected
+                  ? 'Inicia sesión para ver tu espacio LUMA en Google Drive'
+                  : 'No hay archivos que coincidan con este filtro'}
+              </p>
+              <p className="text-xs text-[var(--luma-ink-muted)] max-w-md mx-auto">
+                Los libros que importes o elijas con «Elegir libro de Drive» aparecen en LUMA/Libros y tus cuadernos se guardan en LUMA/Cuadernos.
+              </p>
+            </div>
+          )
         ) : viewMode === 'grid' ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
             {combinedFiles.slice(0, visibleLimit).map((file) => (

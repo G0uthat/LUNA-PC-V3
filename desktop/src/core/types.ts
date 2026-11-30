@@ -218,6 +218,8 @@ export interface AuthSessionState {
   welcomeCompleted: boolean;
   /** true cuando el usuario eligió explícitamente "Omitir este paso (usar sin conexión)" */
   skippedOffline: boolean;
+  /** true mientras Electron restaura silenciosamente la sesión guardada al abrir */
+  restoring?: boolean;
   /** true cuando hay sesión activa en la nube */
   connected: boolean;
   /** Proveedor activo cuando connected === true */

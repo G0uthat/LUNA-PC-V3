@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "jszip": "^3.10.1",
+    "lottie-web": "^5.13.0",
     "lucide-react": "^0.511.0",
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^6.5.438",

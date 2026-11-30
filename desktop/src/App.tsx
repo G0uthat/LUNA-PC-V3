@@ -27,6 +27,7 @@ import { SettingsModal, SettingsTabId } from './components/SettingsModal';
 import { AccountFriendsModal, AccountTabId } from './components/AccountFriendsModal';
 import { CreateActionModal, NotebookTemplateId } from './components/CreateActionModal';
 import { GuideModal } from './components/GuideModal';
+import { LottieAnimationView } from './components/LottieAnimationView';
 import {
   ContextMenuTarget,
   DownloadConfirmModal,
@@ -70,6 +71,7 @@ import {
   deleteDriveFile,
   downloadDriveFileResumable,
   findDriveItem,
+  getAndClearDriveAuthNotice,
   getAndClearRedirectAuthError,
   getDriveAuthState,
   getDriveFileMetadata,
@@ -122,6 +124,7 @@ import {
   renameConnectedDevice,
   resetAccountAvatarToGoogle,
   resetCoreLocalMetadata,
+  setAuthRestoring,
   SyncButtonStatus,
   SyncStatusButton,
   touchCurrentDeviceActivity,
@@ -288,8 +291,12 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Sync Google Drive OAuth status with core multiplatform AuthSession (zero app restart; never logs out on expired access token)
+  // Sync Google Drive OAuth status with core multiplatform AuthSession (zero app restart; never logs out on offline/restoring)
   useEffect(() => {
+    setAuthRestoring(Boolean(driveAuth.restoring));
+    if (driveAuth.restoring && !driveAuth.connected) {
+      return;
+    }
     if (driveAuth.connected) {
       const currentAuth = authSessionRef.current;
       const resolvedEmail =
@@ -314,6 +321,7 @@ export default function App() {
       disconnectAccountSession();
     }
   }, [
+    driveAuth.restoring,
     driveAuth.connected,
     driveAuth.email,
     driveAuth.name,
@@ -392,14 +400,17 @@ export default function App() {
     selfAvatarSrc,
   ]);
 
-  // Restore Electron session from encrypted safeStorage on boot (if online) and handle revoked tokens clearly
+  // Restore Electron session from encrypted safeStorage on boot (works offline & online) and handle revoked/expired tokens
   useEffect(() => {
     if (!window.lumaDesktop?.silentRefreshGoogle) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     let cancelled = false;
     void restoreElectronDriveSession().then((res) => {
       if (cancelled) return;
-      if (!res.restored && res.errorCode === 'token_revoked' && res.errorMessage) {
+      if (
+        !res.restored &&
+        (res.errorCode === 'token_revoked' || res.errorCode === 'session_expired') &&
+        res.errorMessage
+      ) {
         showToast(res.errorMessage, 'error');
       }
     });
@@ -429,13 +440,19 @@ export default function App() {
 
   // Hydrate offline sync queue, quota & auth subscription
   useEffect(() => {
-    const unsub = subscribeDriveAuth(setDriveAuth);
+    const unsub = subscribeDriveAuth((nextState) => {
+      setDriveAuth(nextState);
+      const notice = getAndClearDriveAuthNotice();
+      if (notice) {
+        showToast(notice, 'error');
+      }
+    });
     loadSyncQueue()
       .then(setSyncQueue)
       .catch(() => undefined);
     void refreshStorageQuota();
     return unsub;
-  }, [refreshStorageQuota]);
+  }, [refreshStorageQuota, showToast]);
 
   // Persist Drive sources list whenever updated
   useEffect(() => {
@@ -1979,12 +1996,16 @@ export default function App() {
     };
   }, [runSilentBackgroundSync]);
 
-  // Automatically flush offline queue when internet returns (respecting Wi-Fi policy)
+  // Automatically renew token & flush offline queue when internet returns (respecting Wi-Fi policy)
   useEffect(() => {
     const onOnline = () => {
       const policy = workspaceRef.current.prefs.driveSyncPolicy ?? 'wifi_only';
-      if (canAutoSyncNow(policy) && driveAuthRef.current.connected) {
-        void flushSyncQueue().then(() => refreshAllSources());
+      if (driveAuthRef.current.connected) {
+        void trySilentRefreshToken().then((token) => {
+          if (token && canAutoSyncNow(policy)) {
+            void flushSyncQueue().then(() => refreshAllSources());
+          }
+        });
       }
     };
     window.addEventListener('online', onOnline);
@@ -2514,6 +2535,7 @@ export default function App() {
   const renderSyncButton = (compact = false) => (
     <SyncStatusButton
       connected={driveAuth.connected}
+      restoring={driveAuth.restoring}
       status={syncButtonStatus}
       pendingCount={syncQueue.length}
       lastSyncedAt={lastSyncedAt}
@@ -2530,8 +2552,14 @@ export default function App() {
     const standaloneNb = workspace.notebooks.find((n) => n.id === standaloneNotebookId);
     if (!hydrated && !standaloneNb) {
       return (
-        <div className="h-screen w-screen flex items-center justify-center bg-[var(--luma-bg)] text-[var(--luma-ink)] text-sm">
-          Cargando cuaderno...
+        <div className="h-screen w-screen flex items-center justify-center bg-[var(--luma-bg)] text-[var(--luma-ink)] p-6">
+          <LottieAnimationView
+            preset="library_loading"
+            size={88}
+            layout="stacked"
+            label="Cargando biblioteca y cuaderno..."
+            caption="Restaurando almacenamiento local de Luma."
+          />
         </div>
       );
     }
@@ -2743,6 +2771,7 @@ export default function App() {
                   driveConnected={driveAuth.connected}
                   pendingSyncCount={syncQueue.length}
                   isSyncing={isSyncing}
+                  isLibraryLoading={!hydrated || isSyncing || Boolean(loadingSourceId)}
                   syncButtonSlot={renderSyncButton(false)}
                   onSyncNow={() => void handleSyncNow()}
                   onTapDriveFile={(file, thumb) => void handleTapDriveFile(file, thumb)}
@@ -2963,6 +2992,7 @@ export default function App() {
           <MyAccountView
             session={authSession}
             resolvedAvatarSrc={selfAvatarSrc}
+            isOnline={isOnline}
             isSyncing={isSyncing}
             lastSyncedAt={lastSyncedAt}
             syncError={lastSyncError}
@@ -3214,8 +3244,8 @@ export default function App() {
         onClose={() => setPendingSaveDest(null)}
       />
 
-      {/* Pantalla de Bienvenida (solo en el primer arranque) */}
-      {hydrated && !authSession.welcomeCompleted && (
+      {/* Pantalla de Bienvenida (solo en el primer arranque y tras restaurar sesión) */}
+      {hydrated && !authSession.restoring && !authSession.welcomeCompleted && (
         <WelcomeScreen
           onSignInGoogle={handleCoreSignInGoogle}
           onSkipOffline={completeWelcomeWithSkip}

@@ -35,6 +35,8 @@ interface SyncStatusButtonProps {
   errorMessage?: string | null;
   /** true cuando el token expiró y se renovará al sincronizar/tocar */
   tokenNeedsRenewal?: boolean;
+  /** true mientras se restaura la sesión guardada al iniciar la app */
+  restoring?: boolean;
   /** Variante compacta para barras de lectura o edición de cuadernos */
   compact?: boolean;
   /** Acción al pulsar el botón cuando SÍ hay sesión */
@@ -54,6 +56,7 @@ export const SyncStatusButton: React.FC<SyncStatusButtonProps> = ({
   lastSyncedAt = null,
   errorMessage = null,
   tokenNeedsRenewal = false,
+  restoring = false,
   compact = false,
   onSyncNow,
   onOpenAccount,
@@ -82,6 +85,23 @@ export const SyncStatusButton: React.FC<SyncStatusButtonProps> = ({
       document.removeEventListener('touchstart', onOutside);
     };
   }, [tipOpen]);
+
+  // RESTAURANDO SESIÓN AL INICIAR
+  if (restoring && !connected) {
+    return (
+      <div
+        title="Restaurando sesión guardada de Google..."
+        className={`${
+          compact ? 'h-7 px-2 text-[11px]' : 'h-10 md:h-9 px-3 text-xs'
+        } rounded-lg border border-[var(--luma-border)] bg-[var(--luma-surface)] text-[var(--luma-ink-muted)] inline-flex items-center gap-1.5 font-semibold whitespace-nowrap select-none`}
+      >
+        <RefreshCw className="w-3.5 h-3.5 animate-spin text-[var(--luma-accent)] shrink-0" />
+        <span className={compact ? 'hidden sm:inline' : ''}>
+          {compact ? 'Restaurando...' : 'Restaurando sesión...'}
+        </span>
+      </div>
+    );
+  }
 
   // SIN SESIÓN: tenue/desactivado (sin X), tooltip al hover/tap con enlace a Mi cuenta
   if (!connected) {

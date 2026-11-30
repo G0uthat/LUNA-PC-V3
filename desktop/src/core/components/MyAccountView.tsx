@@ -25,6 +25,7 @@ import { isSafeAvatarSrc, resizeImageFileToDataUrl } from '../../utils/avatarCac
 interface MyAccountViewProps {
   session: AuthSessionState;
   resolvedAvatarSrc?: string;
+  isOnline?: boolean;
   isSyncing?: boolean;
   lastSyncedAt?: number | null;
   syncError?: string | null;
@@ -59,6 +60,7 @@ function renderPlatformIcon(platform: DeviceRecord['platform']) {
 export const MyAccountView: React.FC<MyAccountViewProps> = ({
   session,
   resolvedAvatarSrc,
+  isOnline = true,
   isSyncing = false,
   lastSyncedAt = null,
   syncError = null,
@@ -105,6 +107,25 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({
       setAvatarBusy(false);
     }
   };
+
+  // ESTADO 0: RESTAURANDO SESIÓN AL ABRIR (evita parpadeo a "No has iniciado sesión")
+  if (session.restoring && !session.connected) {
+    return (
+      <div className="space-y-5 luma-view-enter">
+        <div className="p-5 rounded-2xl border border-[var(--luma-border)] bg-[var(--luma-bg)] flex items-center gap-3.5">
+          <div className="w-12 h-12 rounded-2xl bg-[var(--luma-accent-soft)] border border-[var(--luma-accent)]/30 flex items-center justify-center text-[var(--luma-accent)] shrink-0">
+            <RefreshCw className="w-5 h-5 animate-spin" />
+          </div>
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-[var(--luma-ink)]">Restaurando sesión...</h3>
+            <p className="text-xs text-[var(--luma-ink-muted)] leading-relaxed">
+              Verificando tu sesión guardada de Google de forma segura. Tus libros y cuadernos locales siguen listos.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // ESTADO 1: SIN SESIÓN
   if (!session.connected || !session.user) {
@@ -236,8 +257,14 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({
               <Sparkles className="w-3 h-3" />
               {session.entitlement.badgeLabel}
             </span>
-            <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
-              Google Drive conectado
+            <span
+              className={`text-[11px] font-semibold ${
+                isOnline
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {isOnline ? 'Google Drive conectado' : 'Sin conexión · sesión conservada'}
             </span>
           </div>
 
@@ -308,9 +335,11 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({
           <div className="text-[11px] text-[var(--luma-ink-muted)] truncate">
             {syncError
               ? syncError
-              : tokenNeedsRenewal
-                ? 'Toca «Sincronizar ahora» o vuelve a iniciar sesión si Google pide permiso.'
-                : 'Biblioteca, progreso, notas, cuadernos, favoritos, temas y dispositivos.'}
+              : !isOnline
+                ? 'Sin conexión a internet. Tu sesión se conserva y se sincronizará al volver la red.'
+                : tokenNeedsRenewal
+                  ? 'Toca «Sincronizar ahora» o «Renovar acceso» para actualizar la conexión con Google.'
+                  : 'Biblioteca, progreso, notas, cuadernos, favoritos, temas y dispositivos.'}
           </div>
         </div>
 

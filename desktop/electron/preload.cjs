@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('lumaDesktop', {
   getOAuthClientId: () => ipcRenderer.invoke('luma:get-oauth-client-id'),
   oauthGoogle: (payload) => ipcRenderer.invoke('luma:oauth-google', payload),
   silentRefreshGoogle: () => ipcRenderer.invoke('luma:oauth-google-silent'),
+  touchOAuthSession: () => ipcRenderer.invoke('luma:oauth-touch-session'),
   signOutGoogle: () => ipcRenderer.invoke('luma:oauth-google-signout'),
   openDrivePicker: (payload) => ipcRenderer.invoke('luma:open-drive-picker', payload),
 });

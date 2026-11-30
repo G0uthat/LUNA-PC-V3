@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, screen, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, screen, safeStorage, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -22,9 +22,15 @@ const WORKSPACE_FILE = () => path.join(app.getPath('userData'), 'luma-workspace-
 const BOUNDS_FILE = () => path.join(app.getPath('userData'), 'luma-window-bounds.json');
 const OAUTH_SESSION_FILE = () => path.join(app.getPath('userData'), 'luma-oauth-session.enc');
 
+// Días máximos de inactividad antes de exigir nuevo inicio de sesión (sesión deslizante).
+const SESSION_MAX_DAYS = 30;
+const SESSION_MAX_MS = SESSION_MAX_DAYS * 24 * 60 * 60 * 1000;
+const SESSION_EXPIRED_MESSAGE = 'Tu sesión expiró, vuelve a conectar Google';
+
 // Client ID público de tipo "Aplicación de escritorio" en Google Cloud Console (NO usar client_secret).
-// Se lee de variables de entorno de compilación o puede pegarse en DEFAULT_GOOGLE_DESKTOP_CLIENT_ID.
-const DEFAULT_GOOGLE_DESKTOP_CLIENT_ID = '';
+// Se lee de variables de entorno de compilación o usa el Client ID público configurado por defecto.
+const DEFAULT_GOOGLE_DESKTOP_CLIENT_ID =
+  '742509214443-hg1q9eic69efochr25upbum4b5r49h2q.apps.googleusercontent.com';
 const GOOGLE_DESKTOP_CLIENT_ID = (
   process.env.GOOGLE_DESKTOP_CLIENT_ID ||
   process.env.VITE_GOOGLE_DESKTOP_CLIENT_ID ||
@@ -33,8 +39,8 @@ const GOOGLE_DESKTOP_CLIENT_ID = (
 ).trim();
 
 let mainWindow = null;
-let inMemoryGoogleRefreshToken = '';
-let inMemoryRefreshClientId = '';
+let inMemoryGoogleSession = null;
+let lastSessionTouchWriteAt = 0;
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -337,77 +343,128 @@ function isNetworkFailureError(err) {
   );
 }
 
-function saveEncryptedRefreshSession({ refreshToken, clientId }) {
-  if (!refreshToken || !clientId) return;
-  inMemoryGoogleRefreshToken = String(refreshToken);
-  inMemoryRefreshClientId = String(clientId);
+function normalizeSavedProfile(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const email = typeof raw.email === 'string' ? raw.email.trim() : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  const picture = typeof raw.picture === 'string' ? raw.picture.trim() : '';
+  if (!email && !name && !picture) return null;
+  return {
+    ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
+    ...(picture ? { picture } : {}),
+  };
+}
+
+function saveEncryptedRefreshSession({ refreshToken, clientId, profile, lastUsedAt }) {
+  const cleanToken = typeof refreshToken === 'string' ? refreshToken.trim() : '';
+  const cleanClientId = typeof clientId === 'string' ? clientId.trim() : '';
+  if (!cleanToken || !cleanClientId) return;
+
+  const sameToken = inMemoryGoogleSession?.refreshToken === cleanToken;
+  const mergedProfile =
+    normalizeSavedProfile(profile) ||
+    (sameToken ? inMemoryGoogleSession?.profile : undefined);
+  const effectiveLastUsedAt =
+    typeof lastUsedAt === 'number' && Number.isFinite(lastUsedAt) && lastUsedAt > 0
+      ? lastUsedAt
+      : Date.now();
+
+  inMemoryGoogleSession = {
+    refreshToken: cleanToken,
+    clientId: cleanClientId,
+    profile: mergedProfile,
+    lastUsedAt: effectiveLastUsedAt,
+  };
 
   if (!safeStorage.isEncryptionAvailable()) {
     console.warn(
-      '[Luma Auth] safeStorage no está disponible en este sistema; el refresh token solo se conservará en memoria durante esta sesión.'
+      '[Luma Auth] safeStorage no está disponible en este sistema; la sesión solo se conservará en memoria.'
     );
-    try {
-      if (fs.existsSync(OAUTH_SESSION_FILE())) {
-        fs.unlinkSync(OAUTH_SESSION_FILE());
-      }
-    } catch {
-      // ignore
-    }
     return;
   }
 
   try {
     fs.mkdirSync(app.getPath('userData'), { recursive: true });
-    const encryptedBuffer = safeStorage.encryptString(
-      JSON.stringify({
-        refreshToken: inMemoryGoogleRefreshToken,
-        clientId: inMemoryRefreshClientId,
-      })
-    );
+    const encryptedBuffer = safeStorage.encryptString(JSON.stringify(inMemoryGoogleSession));
     fs.writeFileSync(OAUTH_SESSION_FILE(), encryptedBuffer, { mode: 0o600 });
+    lastSessionTouchWriteAt = Date.now();
   } catch (err) {
-    console.error('[Luma Auth] No se pudo cifrar y guardar el refresh token con safeStorage:', err);
+    console.error('[Luma Auth] No se pudo cifrar y guardar la sesión con safeStorage:', err);
   }
 }
 
-function loadEncryptedRefreshSession() {
-  if (inMemoryGoogleRefreshToken && inMemoryRefreshClientId) {
-    return {
-      refreshToken: inMemoryGoogleRefreshToken,
-      clientId: inMemoryRefreshClientId,
-    };
-  }
+function loadEncryptedRefreshSession({ touchSliding = false } = {}) {
+  let session = inMemoryGoogleSession;
 
-  const sessionPath = OAUTH_SESSION_FILE();
-  if (!fs.existsSync(sessionPath) || !safeStorage.isEncryptionAvailable()) {
-    return null;
-  }
-
-  try {
-    const encryptedBuffer = fs.readFileSync(sessionPath);
-    const decrypted = safeStorage.decryptString(encryptedBuffer);
-    const parsed = JSON.parse(decrypted);
-    const refreshToken = typeof parsed?.refreshToken === 'string' ? parsed.refreshToken.trim() : '';
-    const clientId = typeof parsed?.clientId === 'string' ? parsed.clientId.trim() : '';
-    if (!refreshToken) {
-      clearEncryptedRefreshSession();
-      return null;
+  if (!session) {
+    const sessionPath = OAUTH_SESSION_FILE();
+    if (!fs.existsSync(sessionPath)) {
+      return { status: 'missing', session: null };
     }
-    inMemoryGoogleRefreshToken = refreshToken;
-    inMemoryRefreshClientId = clientId || GOOGLE_DESKTOP_CLIENT_ID;
-    return {
-      refreshToken: inMemoryGoogleRefreshToken,
-      clientId: inMemoryRefreshClientId,
-    };
-  } catch {
-    clearEncryptedRefreshSession();
-    return null;
+    if (!safeStorage.isEncryptionAvailable()) {
+      console.warn('[Luma Auth] safeStorage no disponible para descifrar la sesión guardada.');
+      return { status: 'missing', session: null };
+    }
+    try {
+      const encryptedBuffer = fs.readFileSync(sessionPath);
+      const decrypted = safeStorage.decryptString(encryptedBuffer);
+      const parsed = JSON.parse(decrypted);
+      const refreshToken = typeof parsed?.refreshToken === 'string' ? parsed.refreshToken.trim() : '';
+      const clientId =
+        typeof parsed?.clientId === 'string' ? parsed.clientId.trim() : GOOGLE_DESKTOP_CLIENT_ID;
+      if (!refreshToken || !clientId) {
+        console.warn('[Luma Auth] Archivo de sesión inválido o incompleto; limpiando.');
+        clearEncryptedRefreshSession();
+        return { status: 'missing', session: null };
+      }
+      session = {
+        refreshToken,
+        clientId,
+        profile: normalizeSavedProfile(parsed?.profile) || undefined,
+        lastUsedAt:
+          typeof parsed?.lastUsedAt === 'number' && Number.isFinite(parsed.lastUsedAt)
+            ? parsed.lastUsedAt
+            : Date.now(),
+      };
+      inMemoryGoogleSession = session;
+      console.info('[Luma Auth] Token encontrado en safeStorage.', {
+        email: session.profile?.email || '(sin email cacheado)',
+        lastUsedAt: new Date(session.lastUsedAt).toISOString(),
+      });
+    } catch (err) {
+      console.warn('[Luma Auth] Error al descifrar la sesión con safeStorage:', err?.message || err);
+      clearEncryptedRefreshSession();
+      return { status: 'missing', session: null };
+    }
   }
+
+  // Verificar expiración deslizante (SESSION_MAX_DAYS)
+  if (SESSION_MAX_DAYS > 0 && session.lastUsedAt > 0) {
+    const idleMs = Date.now() - session.lastUsedAt;
+    if (idleMs > SESSION_MAX_MS) {
+      console.warn(
+        `[Luma Auth] Sesión expirada por inactividad (${Math.floor(idleMs / 86_400_000)} días > límite de ${SESSION_MAX_DAYS} días).`
+      );
+      clearEncryptedRefreshSession();
+      return { status: 'expired', session: null };
+    }
+  }
+
+  if (touchSliding) {
+    const now = Date.now();
+    session.lastUsedAt = now;
+    if (now - lastSessionTouchWriteAt > 5 * 60 * 1000) {
+      saveEncryptedRefreshSession(session);
+    }
+  }
+
+  return { status: 'ok', session };
 }
 
 function clearEncryptedRefreshSession() {
-  inMemoryGoogleRefreshToken = '';
-  inMemoryRefreshClientId = '';
+  inMemoryGoogleSession = null;
+  lastSessionTouchWriteAt = 0;
   try {
     const sessionPath = OAUTH_SESSION_FILE();
     if (fs.existsSync(sessionPath)) {
@@ -415,6 +472,24 @@ function clearEncryptedRefreshSession() {
     }
   } catch {
     // ignore
+  }
+}
+
+async function fetchGoogleUserProfileWithToken(accessToken) {
+  if (!accessToken) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    return normalizeSavedProfile(data);
+  } catch {
+    return null;
   }
 }
 
@@ -460,16 +535,25 @@ async function exchangeGoogleAuthorizationCode({
     throw new Error(`${codeStr}: ${descStr}`);
   }
 
+  const accessToken = String(data.access_token);
+  const profile = await fetchGoogleUserProfileWithToken(accessToken);
+
   if (data.refresh_token) {
     saveEncryptedRefreshSession({
       refreshToken: String(data.refresh_token),
       clientId,
+      profile,
+      lastUsedAt: Date.now(),
+    });
+    console.info('[Luma Auth] Nuevo refresh token y perfil guardados con safeStorage.', {
+      email: profile?.email,
     });
   }
 
   return {
-    accessToken: String(data.access_token),
+    accessToken,
     expiresIn: Number(data.expires_in) || 3500,
+    profile: profile || undefined,
   };
 }
 
@@ -494,15 +578,30 @@ function renderOAuthCallbackPage({ title, message, success }) {
 }
 
 ipcMain.handle('luma:get-oauth-client-id', () => {
-  return GOOGLE_DESKTOP_CLIENT_ID || loadEncryptedRefreshSession()?.clientId || '';
+  const loaded = loadEncryptedRefreshSession();
+  return GOOGLE_DESKTOP_CLIENT_ID || loaded.session?.clientId || '';
+});
+
+ipcMain.handle('luma:oauth-touch-session', () => {
+  const loaded = loadEncryptedRefreshSession({ touchSliding: true });
+  return loaded.status === 'ok';
 });
 
 ipcMain.handle('luma:oauth-google-silent', async () => {
-  const savedSession = loadEncryptedRefreshSession();
+  const loaded = loadEncryptedRefreshSession();
+  if (loaded.status === 'expired') {
+    return {
+      ok: false,
+      errorCode: 'session_expired',
+      message: SESSION_EXPIRED_MESSAGE,
+    };
+  }
+  const savedSession = loaded.session;
   const refreshToken = savedSession?.refreshToken || '';
   const clientId = savedSession?.clientId || GOOGLE_DESKTOP_CLIENT_ID;
 
   if (!refreshToken) {
+    console.info('[Luma Auth] No hay refresh token guardado en safeStorage.');
     return {
       ok: false,
       errorCode: 'no_session',
@@ -514,6 +613,25 @@ ipcMain.handle('luma:oauth-google-silent', async () => {
       ok: false,
       errorCode: 'missing_client_id',
       message: 'Falta configurar el Client ID de Aplicación de escritorio.',
+    };
+  }
+
+  // Renovar fecha deslizante al usar la app aunque esté sin conexión
+  saveEncryptedRefreshSession({
+    refreshToken,
+    clientId,
+    profile: savedSession.profile,
+    lastUsedAt: Date.now(),
+  });
+
+  if (typeof net?.isOnline === 'function' && !net.isOnline()) {
+    console.info('[Luma Auth] Sin conexión al iniciar; se conserva la sesión guardada en modo offline.');
+    return {
+      ok: false,
+      errorCode: 'network_error',
+      hasSavedSession: true,
+      profile: savedSession.profile,
+      message: 'Sin conexión a internet. Tu sesión se conserva y se renovará al volver la red.',
     };
   }
 
@@ -532,15 +650,20 @@ ipcMain.handle('luma:oauth-google-silent', async () => {
     });
   } catch (err) {
     if (isNetworkFailureError(err)) {
+      console.info('[Luma Auth] Error de red al renovar token; sesión conservada en modo offline.');
       return {
         ok: false,
         errorCode: 'network_error',
-        message: 'Sin conexión a internet. Revisa tu red para renovar la sesión.',
+        hasSavedSession: true,
+        profile: savedSession.profile,
+        message: 'Sin conexión a internet. Tu sesión se conserva y se renovará al volver la red.',
       };
     }
     return {
       ok: false,
       errorCode: 'refresh_failed',
+      hasSavedSession: true,
+      profile: savedSession.profile,
       message: 'No se pudo conectar con Google para renovar la sesión.',
     };
   }
@@ -554,38 +677,56 @@ ipcMain.handle('luma:oauth-google-silent', async () => {
       errDesc.includes('revoked') ||
       errDesc.includes('expired')
     ) {
+      console.warn('[Luma Auth] Refresh token revocado o caducado (invalid_grant). Borrando solo el token.');
       clearEncryptedRefreshSession();
       return {
         ok: false,
         errorCode: 'token_revoked',
-        message: 'Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.',
+        message: SESSION_EXPIRED_MESSAGE,
       };
     }
+    console.warn('[Luma Auth] Fallo transitorio al renovar access token:', {
+      status: res.status,
+      error: data.error,
+    });
     return {
       ok: false,
       errorCode: 'refresh_failed',
+      hasSavedSession: true,
+      profile: savedSession.profile,
       message: data.error_description || 'No se pudo renovar el token de acceso de Google.',
     };
   }
 
-  if (data.refresh_token) {
-    saveEncryptedRefreshSession({
-      refreshToken: String(data.refresh_token),
-      clientId,
-    });
-  }
+  const accessToken = String(data.access_token);
+  const freshProfile =
+    (await fetchGoogleUserProfileWithToken(accessToken)) || savedSession.profile;
+
+  saveEncryptedRefreshSession({
+    refreshToken: data.refresh_token ? String(data.refresh_token) : refreshToken,
+    clientId,
+    profile: freshProfile,
+    lastUsedAt: Date.now(),
+  });
+
+  console.info('[Luma Auth] Access token renovado silenciosamente con éxito.', {
+    email: freshProfile?.email,
+    expiresIn: Number(data.expires_in) || 3500,
+  });
 
   return {
     ok: true,
-    accessToken: String(data.access_token),
+    accessToken,
     expiresIn: Number(data.expires_in) || 3500,
+    profile: freshProfile,
   };
 });
 
 ipcMain.handle('luma:oauth-google-signout', async () => {
-  const savedSession = loadEncryptedRefreshSession();
-  const tokenToRevoke = savedSession?.refreshToken || '';
+  const loaded = loadEncryptedRefreshSession();
+  const tokenToRevoke = loaded.session?.refreshToken || '';
   clearEncryptedRefreshSession();
+  console.info('[Luma Auth] Sesión cerrada manualmente: token cifrado eliminado.');
 
   if (tokenToRevoke) {
     try {
@@ -598,6 +739,7 @@ ipcMain.handle('luma:oauth-google-signout', async () => {
         signal: controller.signal,
       });
       clearTimeout(timer);
+      console.info('[Luma Auth] Refresh token revocado en Google correctamente.');
     } catch {
       // Offline or already revoked; local encrypted session is already cleared
     }

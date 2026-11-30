@@ -31,6 +31,7 @@ import { ViewportProfile } from '../hooks/useViewportProfile';
 import { DriveFileItem, SyncItemState } from '../drive/driveTypes';
 import { formatBytes } from '../drive/driveCache';
 import { LazyDriveThumb } from './SourcesWorkspace';
+import { LottieAnimationView } from './LottieAnimationView';
 
 interface LibraryWorkspaceProps {
   mode: 'home' | 'library' | 'sagas' | 'notebooks';
@@ -43,6 +44,7 @@ interface LibraryWorkspaceProps {
   driveConnected?: boolean;
   pendingSyncCount?: number;
   isSyncing?: boolean;
+  isLibraryLoading?: boolean;
   syncButtonSlot?: React.ReactNode;
   onSyncNow?: () => void;
   onTapDriveFile?: (file: DriveFileItem, thumb?: string | null) => void;
@@ -192,6 +194,7 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
   driveConnected = false,
   pendingSyncCount = 0,
   isSyncing = false,
+  isLibraryLoading = false,
   syncButtonSlot,
   onSyncNow,
   onTapDriveFile,
@@ -429,6 +432,19 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
 
   const renderBookGrid = (hits: DocumentSearchHit[]) => {
     if (hits.length === 0) {
+      if (isLibraryLoading && !trimmedQuery) {
+        return (
+          <div className="py-12 px-6 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] flex items-center justify-center">
+            <LottieAnimationView
+              preset="library_loading"
+              size={92}
+              layout="stacked"
+              label="Cargando tu biblioteca..."
+              caption="Preparando libros, progreso de lectura y fuentes conectadas."
+            />
+          </div>
+        );
+      }
       return (
         <div className="py-14 px-6 text-center rounded-xl border border-dashed border-[var(--luma-border)] bg-[var(--luma-surface)]">
           <p className="text-sm font-medium text-[var(--luma-ink)]">
@@ -848,6 +864,22 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
             })}
           </div>
         </div>
+
+        {/* Library Loading Banner with Lottie Animation */}
+        {isLibraryLoading && documents.length > 0 && (
+          <div className="rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] px-4 py-2.5 flex items-center justify-between gap-3">
+            <LottieAnimationView
+              preset="library_loading"
+              size={44}
+              label="Cargando bibliotecas y fuentes..."
+              caption={
+                driveConnected
+                  ? 'Sincronizando libros, cuadernos y metadatos con Google Drive.'
+                  : 'Cargando catálogo local de Luma.'
+              }
+            />
+          </div>
+        )}
 
         {/* Live Global Search Content Matches Summary Banner */}
         {trimmedQuery && (

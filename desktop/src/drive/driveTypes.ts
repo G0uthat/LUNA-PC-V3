@@ -11,6 +11,8 @@ export interface DriveCredentials {
 
 export interface DriveAuthState {
   connected: boolean;
+  restoring?: boolean;
+  offlineSession?: boolean;
   email?: string;
   name?: string;
   picture?: string;

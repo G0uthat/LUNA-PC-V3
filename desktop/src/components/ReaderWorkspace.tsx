@@ -18,7 +18,6 @@ import {
   Highlighter,
   Languages,
   List,
-  Loader2,
   Maximize2,
   MessageSquarePlus,
   Minimize2,
@@ -58,6 +57,7 @@ import { getThemeSpec, LUMA_THEMES } from '../themes';
 import { ViewportProfile } from '../hooks/useViewportProfile';
 import { lookupWordMeaning, WordLookupResult } from '../utils/dictionaryLookup';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
+import { LottieAnimationView } from './LottieAnimationView';
 
 interface ReaderWorkspaceProps {
   document: LumaDocument;
@@ -183,12 +183,39 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const [inDocSearchOpen, setInDocSearchOpen] = useState(false);
   const [inDocQuery, setInDocQuery] = useState('');
   const [exportToast, setExportToast] = useState<string | null>(null);
+  const [translationFilterNotice, setTranslationFilterNotice] = useState<
+    'applying' | 'reverting' | null
+  >(null);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const fadeTimerRef = useRef<number | null>(null);
+  const translationFilterTimerRef = useRef<number | null>(null);
 
   const isDrawingMode = activeTool !== 'select' && activeTool !== 'sticky';
+
+  const handleToggleTranslationFilter = () => {
+    setTranslateManhwa((prev) => {
+      const next = !prev;
+      setTranslationFilterNotice(next ? 'applying' : 'reverting');
+      if (translationFilterTimerRef.current) {
+        window.clearTimeout(translationFilterTimerRef.current);
+      }
+      translationFilterTimerRef.current = window.setTimeout(() => {
+        setTranslationFilterNotice(null);
+        translationFilterTimerRef.current = null;
+      }, 900);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (translationFilterTimerRef.current) {
+        window.clearTimeout(translationFilterTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setUnitIndex(doc.currentUnit || 0);
@@ -959,7 +986,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
             {doc.manhwaPanels && (
               <button
                 type="button"
-                onClick={() => setTranslateManhwa((v) => !v)}
+                onClick={handleToggleTranslationFilter}
                 className={`h-7 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                   translateManhwa
                     ? 'bg-[var(--luma-accent)] text-[var(--luma-on-accent)]'
@@ -1284,7 +1311,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
                 icon: <Languages className="w-4 h-4" />,
                 active: translateManhwa,
                 onClick: () => {
-                  setTranslateManhwa((v) => !v);
+                  handleToggleTranslationFilter();
                   setReaderMenuOpen(false);
                 },
               },
@@ -1606,6 +1633,26 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
 
         {/* Center Reading Stage */}
         <div className="flex-1 min-w-0 relative flex flex-col overflow-hidden">
+          {/* Translation Filter Application Overlay */}
+          {translationFilterNotice && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 w-[min(92%,360px)] rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)]/95 backdrop-blur-md shadow-xl px-3.5 py-2.5 pointer-events-none">
+              <LottieAnimationView
+                preset="translation_filter"
+                size={44}
+                label={
+                  translationFilterNotice === 'applying'
+                    ? 'Aplicando filtro de traducción...'
+                    : 'Restaurando texto original...'
+                }
+                caption={
+                  translationFilterNotice === 'applying'
+                    ? 'Convirtiendo diálogos al español con ajuste visual.'
+                    : 'Mostrando versión en idioma original.'
+                }
+              />
+            </div>
+          )}
+
           {/* Inline Contextual Word Meaning Mini-Screen + Highlight Controls */}
           {selectionText && (
             <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 w-[min(94%,490px)] rounded-2xl border border-[var(--luma-border)] bg-[var(--luma-surface)] shadow-2xl p-3.5 space-y-3">
@@ -1664,9 +1711,17 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
                 </div>
 
                 {lookupLoading ? (
-                  <div className="py-3 flex items-center gap-2 text-xs text-[var(--luma-ink-muted)]">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--luma-accent)]" />
-                    <span>Consultando significado...</span>
+                  <div className="py-1.5">
+                    <LottieAnimationView
+                      preset="translation_filter"
+                      size={40}
+                      label={
+                        lookupTab === 'translate'
+                          ? 'Aplicando filtro de traducción...'
+                          : 'Consultando traducción y significado...'
+                      }
+                      caption="Procesando diccionario contextual y motor lingüístico."
+                    />
                   </div>
                 ) : lookupTab === 'meaning' ? (
                   lookupResult && lookupResult.definitions.length > 0 ? (

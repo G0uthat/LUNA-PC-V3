@@ -12,7 +12,9 @@ export default defineConfig(({ mode }) => {
   const rawBase = process.env.VITE_BASE_PATH?.trim() || '/';
   const withLead = rawBase.startsWith('/') ? rawBase : `/${rawBase}`;
   const webBase = withLead.endsWith('/') ? withLead : `${withLead}/`;
-  const webClientId = (process.env.VITE_GOOGLE_CLIENT_ID || '').trim();
+  const defaultClientId =
+    '742509214443-hg1q9eic69efochr25upbum4b5r49h2q.apps.googleusercontent.com';
+  const webClientId = (process.env.VITE_GOOGLE_CLIENT_ID || defaultClientId).trim();
   const desktopClientId = (
     process.env.VITE_GOOGLE_DESKTOP_CLIENT_ID ||
     process.env.GOOGLE_DESKTOP_CLIENT_ID ||

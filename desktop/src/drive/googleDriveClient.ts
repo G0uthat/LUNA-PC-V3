@@ -35,6 +35,7 @@ export const GOOGLE_OAUTH_SCOPES = [
 
 export const UNAVAILABLE_LOGIN_MESSAGE =
   'El inicio de sesión no está disponible en este momento';
+export const SESSION_EXPIRED_NOTICE = 'Tu sesión expiró, vuelve a conectar Google';
 
 // Strict in-memory token store (NEVER written to localStorage/sessionStorage!)
 let inMemoryAccessToken: string | null = null;
@@ -42,9 +43,13 @@ let inMemoryTokenExpiresAt = 0;
 let inMemoryUser: { email?: string; name?: string; picture?: string } = {};
 let sessionActive = false;
 let tokenNeedsRenewal = false;
+let offlineSession = false;
+let restoringSession =
+  typeof window !== 'undefined' && Boolean(window.lumaDesktop?.silentRefreshGoogle);
 let refreshTimerId: number | null = null;
 let silentRefreshPromise: Promise<string | null> | null = null;
 let redirectHydrationError: string | null = null;
+let pendingAuthNotice: string | null = null;
 
 const OAUTH_REDIRECT_STATE_KEY = 'luma_oauth_redirect_state_v1';
 
@@ -64,13 +69,22 @@ export function subscribeDriveAuth(listener: AuthListener): () => void {
   };
 }
 
+export function getAndClearDriveAuthNotice(): string | null {
+  const msg = pendingAuthNotice;
+  pendingAuthNotice = null;
+  return msg;
+}
+
 export function getDriveAuthState(): DriveAuthState {
   const validToken = Boolean(
     inMemoryAccessToken && Date.now() < inMemoryTokenExpiresAt - 15_000
   );
   const connected = sessionActive || validToken;
+  const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine;
   return {
     connected,
+    restoring: restoringSession,
+    offlineSession: connected && (offlineSession || isOfflineNow),
     email: connected ? inMemoryUser.email : undefined,
     name: connected ? inMemoryUser.name : undefined,
     picture: connected ? inMemoryUser.picture : undefined,
@@ -142,8 +156,12 @@ export function translateDriveError(err: unknown): string {
   if (lower.includes('login_timeout') || lower.includes('tiempo de espera agotado')) {
     return 'Tiempo de espera agotado al iniciar sesión con Google en el navegador.';
   }
-  if (lower.includes('token_revoked') || lower.includes('invalid_grant')) {
-    return 'Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.';
+  if (
+    lower.includes('token_revoked') ||
+    lower.includes('invalid_grant') ||
+    lower.includes('session_expired')
+  ) {
+    return SESSION_EXPIRED_NOTICE;
   }
   if (
     lower.includes('org_internal') ||
@@ -203,8 +221,13 @@ function mapGisCallbackError(codeOrType: string, description?: string): Error {
     return new Error('Tiempo de espera agotado al iniciar sesión con Google en el navegador.');
   }
 
-  if (code === 'token_revoked' || code === 'invalid_grant' || combined.includes('revocad')) {
-    return new Error('Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.');
+  if (
+    code === 'token_revoked' ||
+    code === 'invalid_grant' ||
+    code === 'session_expired' ||
+    combined.includes('revocad')
+  ) {
+    return new Error(SESSION_EXPIRED_NOTICE);
   }
 
   if (
@@ -286,10 +309,16 @@ function scheduleSilentRefresh(expiresInSec: number) {
     window.clearTimeout(refreshTimerId);
     refreshTimerId = null;
   }
-  const delayMs = Math.max(60_000, (expiresInSec - 240) * 1000);
+  const fiftyMinutesMs = 50 * 60 * 1000;
+  const beforeExpiryMs = Math.max(60_000, (expiresInSec - 600) * 1000);
+  const delayMs = Math.min(fiftyMinutesMs, beforeExpiryMs);
+  console.info(
+    `[Luma Auth] Próxima renovación automática de access token en ~${Math.round(delayMs / 60_000)} min.`
+  );
   refreshTimerId = window.setTimeout(() => {
     if (!sessionActive) return;
     if (!navigator.onLine) {
+      offlineSession = true;
       tokenNeedsRenewal = true;
       emitAuthState();
       return;
@@ -447,51 +476,93 @@ if (typeof window !== 'undefined') {
 
 export async function restoreElectronDriveSession(): Promise<{
   restored: boolean;
+  preservedOffline?: boolean;
   errorCode?: string;
   errorMessage?: string;
 }> {
   if (typeof window === 'undefined' || !window.lumaDesktop?.silentRefreshGoogle) {
+    restoringSession = false;
+    emitAuthState();
     return { restored: false };
   }
+
+  restoringSession = true;
+  emitAuthState();
+
   try {
+    console.info('[Luma Auth] Restaurando sesión guardada desde safeStorage...');
     const res = await window.lumaDesktop.silentRefreshGoogle();
+
     if (res?.ok && res.accessToken) {
       const expiresIn = res.expiresIn ?? 3500;
       inMemoryAccessToken = res.accessToken;
       inMemoryTokenExpiresAt = Date.now() + expiresIn * 1000;
+      if (res.profile) {
+        inMemoryUser = {
+          email: res.profile.email || inMemoryUser.email,
+          name: res.profile.name || inMemoryUser.name,
+          picture: res.profile.picture || inMemoryUser.picture,
+        };
+      }
       sessionActive = true;
+      offlineSession = false;
       tokenNeedsRenewal = false;
+      restoringSession = false;
       await fetchGoogleUserInfo(res.accessToken);
       scheduleSilentRefresh(expiresIn);
       emitAuthState();
-      console.info('[Luma Auth] Sesión de escritorio restaurada desde safeStorage.');
+      console.info('[Luma Auth] Sesión restaurada y access token renovado automáticamente.', {
+        email: inMemoryUser.email,
+      });
       return { restored: true };
     }
 
-    if (res?.errorCode === 'token_revoked') {
-      console.warn('[Luma Auth] Refresh token revocado o expirado al restaurar sesión.');
-      signOutGoogleDrive();
+    if (res?.errorCode === 'token_revoked' || res?.errorCode === 'session_expired') {
+      console.warn(`[Luma Auth] Sesión expirada o revocada al abrir (${res.errorCode}).`);
+      restoringSession = false;
+      signOutGoogleDrive({ notice: SESSION_EXPIRED_NOTICE });
       return {
         restored: false,
-        errorCode: 'token_revoked',
-        errorMessage:
-          res.message || 'Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.',
+        errorCode: res.errorCode,
+        errorMessage: SESSION_EXPIRED_NOTICE,
       };
     }
 
-    if (res?.errorCode === 'network_error') {
+    if (
+      (res?.errorCode === 'network_error' || res?.errorCode === 'refresh_failed') &&
+      res?.hasSavedSession
+    ) {
+      console.info('[Luma Auth] Sin internet al abrir; conservando sesión guardada en modo offline.', {
+        email: res.profile?.email,
+      });
+      if (res.profile) {
+        inMemoryUser = {
+          email: res.profile.email || inMemoryUser.email,
+          name: res.profile.name || inMemoryUser.name,
+          picture: res.profile.picture || inMemoryUser.picture,
+        };
+      }
+      sessionActive = true;
+      offlineSession = true;
       tokenNeedsRenewal = true;
+      restoringSession = false;
       emitAuthState();
       return {
         restored: false,
-        errorCode: 'network_error',
+        preservedOffline: true,
+        errorCode: res.errorCode,
         errorMessage:
-          res.message || 'Sin conexión a internet. Revisa tu red para renovar la sesión.',
+          res.message || 'Sin conexión a internet. Tu sesión se conserva hasta recuperar red.',
       };
     }
 
+    console.info('[Luma Auth] No se encontró sesión guardada en este dispositivo.');
+    restoringSession = false;
+    emitAuthState();
     return { restored: false, errorCode: res?.errorCode };
   } catch (err) {
+    restoringSession = false;
+    emitAuthState();
     return {
       restored: false,
       errorMessage: err instanceof Error ? err.message : undefined,
@@ -511,13 +582,15 @@ export async function trySilentRefreshToken(): Promise<string | null> {
   silentRefreshPromise = (async () => {
     try {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        offlineSession = true;
         tokenNeedsRenewal = true;
         emitAuthState();
         return null;
       }
-      console.info('[Luma Auth] Intentando renovar token silenciosamente sin cerrar sesión...');
+      console.info('[Luma Auth] Renovando access token silenciosamente...');
       const next = await signInWithGoogleDrive({ silent: true });
       if (next.connected && getInMemoryAccessToken()) {
+        offlineSession = false;
         tokenNeedsRenewal = false;
         console.info('[Luma Auth] Token renovado silenciosamente con éxito.');
         return getInMemoryAccessToken();
@@ -525,12 +598,21 @@ export async function trySilentRefreshToken(): Promise<string | null> {
       return null;
     } catch (err) {
       const msg = err instanceof Error ? err.message.toLowerCase() : '';
-      if (msg.includes('token_revoked') || msg.includes('revocad') || msg.includes('invalid_grant')) {
-        console.warn('[Luma Auth] Refresh token revocado durante renovación automática.');
-        signOutGoogleDrive();
+      if (
+        msg.includes('token_revoked') ||
+        msg.includes('session_expired') ||
+        msg.includes('revocad') ||
+        msg.includes('invalid_grant') ||
+        msg.includes('vuelve a conectar google')
+      ) {
+        console.warn('[Luma Auth] Refresh token revocado o expirado durante renovación.');
+        signOutGoogleDrive({ notice: SESSION_EXPIRED_NOTICE });
         return null;
       }
       console.warn('[Luma Auth] Renovación silenciosa pendiente (sesión conservada):', err);
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        offlineSession = true;
+      }
       tokenNeedsRenewal = true;
       emitAuthState();
       return null;
@@ -578,23 +660,28 @@ export async function signInWithGoogleDrive(
           const expiresIn = refreshed.expiresIn ?? 3500;
           inMemoryAccessToken = refreshed.accessToken;
           inMemoryTokenExpiresAt = Date.now() + expiresIn * 1000;
+          if (refreshed.profile) {
+            inMemoryUser = {
+              email: refreshed.profile.email || inMemoryUser.email,
+              name: refreshed.profile.name || inMemoryUser.name,
+              picture: refreshed.profile.picture || inMemoryUser.picture,
+            };
+          }
           sessionActive = true;
+          offlineSession = false;
           tokenNeedsRenewal = false;
+          restoringSession = false;
           await fetchGoogleUserInfo(refreshed.accessToken);
           scheduleSilentRefresh(expiresIn);
           emitAuthState();
           return getDriveAuthState();
         }
-        if (refreshed?.errorCode === 'token_revoked') {
-          signOutGoogleDrive();
-          throw new Error(
-            `token_revoked: ${
-              refreshed.message ||
-              'Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.'
-            }`
-          );
+        if (refreshed?.errorCode === 'token_revoked' || refreshed?.errorCode === 'session_expired') {
+          signOutGoogleDrive({ notice: SESSION_EXPIRED_NOTICE });
+          throw new Error(`${refreshed.errorCode}: ${SESSION_EXPIRED_NOTICE}`);
         }
         if (refreshed?.errorCode === 'network_error') {
+          offlineSession = true;
           tokenNeedsRenewal = true;
           emitAuthState();
           throw new Error(
@@ -615,8 +702,18 @@ export async function signInWithGoogleDrive(
       const expiresIn = result.expiresIn ?? 3500;
       inMemoryAccessToken = result.accessToken;
       inMemoryTokenExpiresAt = Date.now() + expiresIn * 1000;
+      if (result.profile) {
+        inMemoryUser = {
+          email: result.profile.email || inMemoryUser.email,
+          name: result.profile.name || inMemoryUser.name,
+          picture: result.profile.picture || inMemoryUser.picture,
+        };
+      }
       sessionActive = true;
+      offlineSession = false;
       tokenNeedsRenewal = false;
+      restoringSession = false;
+      pendingAuthNotice = null;
       await fetchGoogleUserInfo(result.accessToken);
       scheduleSilentRefresh(expiresIn);
       emitAuthState();
@@ -730,7 +827,7 @@ export async function signInWithGoogleDrive(
   });
 }
 
-export function signOutGoogleDrive(): void {
+export function signOutGoogleDrive(options?: { notice?: string }): void {
   if (refreshTimerId) {
     window.clearTimeout(refreshTimerId);
     refreshTimerId = null;
@@ -740,7 +837,12 @@ export function signOutGoogleDrive(): void {
   inMemoryTokenExpiresAt = 0;
   inMemoryUser = {};
   sessionActive = false;
+  offlineSession = false;
   tokenNeedsRenewal = false;
+  restoringSession = false;
+  if (options?.notice) {
+    pendingAuthNotice = options.notice;
+  }
   if (typeof window !== 'undefined' && window.lumaDesktop?.signOutGoogle) {
     void window.lumaDesktop.signOutGoogle();
   }
@@ -751,7 +853,7 @@ export function signOutGoogleDrive(): void {
       // ignore
     }
   }
-  console.info('[Luma Auth] Sesión de Google cerrada explícitamente.');
+  console.info('[Luma Auth] Sesión de Google cerrada; los datos locales se conservan intactos.');
   emitAuthState();
 }
 
@@ -1143,6 +1245,8 @@ export async function downloadDriveFileResumable(
   const totalExpected = file.size > 0 ? file.size : 0;
   const CHUNK_SIZE = 512 * 1024; // 512KB ranges so pause/resume works reliably on mobile!
   const url = `${DRIVE_API}/files/${encodeURIComponent(file.id)}?alt=media&supportsAllDrives=true`;
+  let activeToken = token;
+  let retried401 = false;
 
   try {
     // If file size is known and > 0, download in resumable HTTP Range chunks
@@ -1155,11 +1259,22 @@ export async function downloadDriveFileResumable(
 
         const res = await fetch(url, {
           headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${activeToken}`,
             Range: `bytes=${loadedBytes}-${rangeEnd}`,
           },
           signal: abortCtrl.signal,
         });
+
+        if (res.status === 401 && !retried401 && sessionActive) {
+          retried401 = true;
+          inMemoryAccessToken = null;
+          inMemoryTokenExpiresAt = 0;
+          const renewed = await trySilentRefreshToken();
+          if (renewed) {
+            activeToken = renewed;
+            continue;
+          }
+        }
 
         if (!res.ok && res.status !== 206) {
           throw new Error(`${res.status} ${res.statusText}`);
@@ -1198,10 +1313,24 @@ export async function downloadDriveFileResumable(
     } else {
       // Unknown file size: stream directly
       abortCtrl = new AbortController();
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${token}` },
+      let res = await fetch(url, {
+        headers: { Authorization: `Bearer ${activeToken}` },
         signal: abortCtrl.signal,
       });
+      if (res.status === 401 && !retried401 && sessionActive) {
+        retried401 = true;
+        inMemoryAccessToken = null;
+        inMemoryTokenExpiresAt = 0;
+        const renewed = await trySilentRefreshToken();
+        if (renewed) {
+          activeToken = renewed;
+          abortCtrl = new AbortController();
+          res = await fetch(url, {
+            headers: { Authorization: `Bearer ${activeToken}` },
+            signal: abortCtrl.signal,
+          });
+        }
+      }
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
       const t0 = performance.now();
       const reader = res.body?.getReader();
@@ -1329,17 +1458,28 @@ export async function uploadFileResumable(params: {
     metadata.appProperties = params.appProperties;
   }
 
-  // Step 1: Initiate resumable upload session
-  const initRes = await fetch(initUrl, {
-    method: isUpdate ? 'PATCH' : 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json; charset=UTF-8',
-      'X-Upload-Content-Type': params.mimeType,
-      'X-Upload-Content-Length': String(blob.size),
-    },
-    body: JSON.stringify(metadata),
-  });
+  // Step 1: Initiate resumable upload session (retry once on 401)
+  const sendInit = (bearer: string) =>
+    fetch(initUrl, {
+      method: isUpdate ? 'PATCH' : 'POST',
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': params.mimeType,
+        'X-Upload-Content-Length': String(blob.size),
+      },
+      body: JSON.stringify(metadata),
+    });
+
+  let initRes = await sendInit(token);
+  if (initRes.status === 401 && sessionActive) {
+    inMemoryAccessToken = null;
+    inMemoryTokenExpiresAt = 0;
+    const renewed = await trySilentRefreshToken();
+    if (renewed) {
+      initRes = await sendInit(renewed);
+    }
+  }
 
   if (!initRes.ok) {
     const errText = await initRes.text().catch(() => '');

@@ -617,19 +617,27 @@ export interface LumaDesktopBridge {
   oauthGoogle?: (payload: {
     clientId: string;
     scope: string;
-  }) => Promise<{ accessToken: string; expiresIn: number }>;
+  }) => Promise<{
+    accessToken: string;
+    expiresIn: number;
+    profile?: { email?: string; name?: string; picture?: string };
+  }>;
   silentRefreshGoogle?: () => Promise<{
     ok: boolean;
     accessToken?: string;
     expiresIn?: number;
+    hasSavedSession?: boolean;
+    profile?: { email?: string; name?: string; picture?: string };
     errorCode?:
       | 'no_session'
       | 'missing_client_id'
       | 'network_error'
       | 'token_revoked'
+      | 'session_expired'
       | 'refresh_failed';
     message?: string;
   }>;
+  touchOAuthSession?: () => Promise<boolean>;
   signOutGoogle?: () => Promise<void>;
   openDrivePicker?: (payload: {
     accessToken: string;

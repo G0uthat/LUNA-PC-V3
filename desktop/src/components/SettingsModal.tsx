@@ -43,6 +43,7 @@ import { LUMA_THEMES } from '../themes';
 import { ViewportProfile } from '../hooks/useViewportProfile';
 import { LumaBrandLogo } from './LumaBrandLogo';
 import { PWAInstallButton } from './PWAInstallButton';
+import { LottieAnimationView } from './LottieAnimationView';
 import {
   DriveAuthState,
   DriveSource,
@@ -558,23 +559,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                     <span
                       className={`px-2.5 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1.5 ${
-                        driveAuth.connected
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-                          : 'bg-[var(--luma-surface-alt)] text-[var(--luma-ink-muted)]'
+                        driveAuth.restoring && !driveAuth.connected
+                          ? 'bg-[var(--luma-accent-soft)] text-[var(--luma-accent)]'
+                          : driveAuth.connected && driveAuth.offlineSession
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            : driveAuth.connected
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                              : 'bg-[var(--luma-surface-alt)] text-[var(--luma-ink-muted)]'
                       }`}
                     >
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
-                          driveAuth.connected ? 'bg-emerald-500' : 'bg-[var(--luma-ink-muted)]'
+                          driveAuth.restoring && !driveAuth.connected
+                            ? 'bg-[var(--luma-accent)] animate-pulse'
+                            : driveAuth.connected && driveAuth.offlineSession
+                              ? 'bg-amber-500'
+                              : driveAuth.connected
+                                ? 'bg-emerald-500'
+                                : 'bg-[var(--luma-ink-muted)]'
                         }`}
                       />
-                      {driveAuth.connected
-                        ? `Conectado · ${driveAuth.email || driveAuth.name || 'Google Drive'}`
-                        : 'Sin conexión'}
+                      {driveAuth.restoring && !driveAuth.connected
+                        ? 'Restaurando sesión...'
+                        : driveAuth.connected && driveAuth.offlineSession
+                          ? `Sin conexión · ${driveAuth.email || driveAuth.name || 'Sesión guardada'}`
+                          : driveAuth.connected
+                            ? `Conectado · ${driveAuth.email || driveAuth.name || 'Google Drive'}`
+                            : 'Sin conexión'}
                     </span>
                   </div>
 
-                  {!driveAuth.connected ? (
+                  {driveAuth.restoring && !driveAuth.connected ? (
+                    <div className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] text-xs text-[var(--luma-ink-muted)]">
+                      <RefreshCw className="w-4 h-4 animate-spin text-[var(--luma-accent)] shrink-0" />
+                      <span>Restaurando tu sesión guardada de Google...</span>
+                    </div>
+                  ) : !driveAuth.connected ? (
                     <GoogleSignInAction
                       label="Iniciar sesión con Google"
                       onSignInGoogle={async () => {
@@ -1345,8 +1365,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </button>
                     ))}
                   </div>
-                  <div className="p-3 rounded-xl border border-[var(--luma-accent)]/35 bg-[var(--luma-accent-soft)]/50 text-xs text-[var(--luma-ink)] leading-relaxed">
-                    Listo para usar sin claves: muestra el significado y la traducción al instante en una ventana flotante al seleccionar cualquier palabra o globo de manhwa.
+                  <div className="p-3 rounded-xl border border-[var(--luma-accent)]/35 bg-[var(--luma-accent-soft)]/50">
+                    <LottieAnimationView
+                      preset="translation_filter"
+                      size={42}
+                      label={
+                        prefs.translationEngine === 'google'
+                          ? 'Filtro de traducción en línea activo'
+                          : 'Filtro de glosario local integrado activo'
+                      }
+                      caption="Listo para usar sin claves: muestra el significado y la traducción al instante en una ventana flotante al seleccionar cualquier palabra o globo de manhwa."
+                    />
                   </div>
                 </section>
 

@@ -222,9 +222,13 @@ function buildInitialState(): AuthSessionState {
       .map((d) => normalizeDeviceRecord(d, deviceId)),
   ].slice(0, LUMA_CORE_CONFIG.maxConnectedDevices);
 
+  const isDesktopSilentCapable =
+    typeof window !== 'undefined' && Boolean(window.lumaDesktop?.silentRefreshGoogle);
+
   return {
     welcomeCompleted: onboarding.welcomeCompleted,
     skippedOffline: onboarding.skippedOffline,
+    restoring: isDesktopSilentCapable,
     connected: false,
     provider: null,
     user: null,
@@ -250,6 +254,11 @@ export function getAuthSession(): AuthSessionState {
 export function getRemovedDevices(): RemovedDeviceRecord[] {
   const meta = readProfileMeta();
   return Array.isArray(meta.removedDevices) ? meta.removedDevices : [];
+}
+
+export function setAuthRestoring(restoring: boolean): void {
+  if (Boolean(state.restoring) === restoring) return;
+  emit({ ...state, restoring });
 }
 
 export function subscribeAuthSession(listener: (next: AuthSessionState) => void): () => void {
@@ -361,6 +370,7 @@ export function connectAccountSession(params: {
     ...state,
     welcomeCompleted: true,
     skippedOffline: false,
+    restoring: false,
     connected: true,
     provider: params.provider,
     user,
@@ -395,6 +405,9 @@ export function touchCurrentDeviceActivity(): DeviceRecord {
       );
   const meta = readProfileMeta();
   writeProfileMeta({ ...meta, devices: resolvedDevices });
+  if (state.connected && typeof window !== 'undefined' && window.lumaDesktop?.touchOAuthSession) {
+    void window.lumaDesktop.touchOAuthSession();
+  }
   emit({ ...state, devices: resolvedDevices });
   return resolvedDevices.find((d) => d.id === state.currentDeviceId)!;
 }
@@ -409,6 +422,7 @@ export function disconnectAccountSession(): void {
     ...state,
     welcomeCompleted: true,
     skippedOffline: true,
+    restoring: false,
     connected: false,
     provider: null,
     user: null,
