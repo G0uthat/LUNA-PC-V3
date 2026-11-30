@@ -244,8 +244,23 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
     }
   };
 
-  const renderSyncBadge = (state?: SyncItemState, hasDrive?: boolean) => {
+  const renderSyncBadge = (
+    state?: SyncItemState,
+    hasDrive?: boolean,
+    needsRemoteDownload?: boolean
+  ) => {
     if (!driveConnected) return null;
+    if (needsRemoteDownload && hasDrive) {
+      return (
+        <span
+          title="Sincronizado desde otro dispositivo · Toca para descargar desde Google Drive"
+          className="inline-flex items-center gap-1 text-[10px] font-semibold text-[var(--luma-accent)]"
+        >
+          <Cloud className="w-3 h-3 shrink-0" />
+          <span>En nube</span>
+        </span>
+      );
+    }
     const effective = state ?? (hasDrive ? 'synced' : undefined);
     if (!effective) return null;
     if (effective === 'synced') {
@@ -615,7 +630,11 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
               <div className="flex items-center justify-between gap-2 text-xs text-[var(--luma-ink-muted)]">
                 <span className="truncate">{doc.genre}</span>
                 <div className="flex items-center gap-2 shrink-0">
-                  {renderSyncBadge(doc.syncState, Boolean(doc.driveFileId))}
+                  {renderSyncBadge(
+                    doc.syncState,
+                    Boolean(doc.driveFileId),
+                    Boolean(doc.needsRemoteDownload)
+                  )}
                   <span className="tabular-nums font-medium text-[var(--luma-ink)]">
                     {Math.round(doc.progressPercent * 100)}%
                   </span>

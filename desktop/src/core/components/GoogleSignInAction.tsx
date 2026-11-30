@@ -35,7 +35,12 @@ export const GoogleSignInAction: React.FC<GoogleSignInActionProps> = ({
     typeof navigator === 'undefined' ? true : navigator.onLine
   );
 
-  const buildClientId = LUMA_CORE_CONFIG.publicGoogleClientId.trim();
+  const isElectronNativeOAuth = Boolean(window.lumaDesktop?.oauthGoogle);
+  const buildClientId = (
+    isElectronNativeOAuth
+      ? LUMA_CORE_CONFIG.publicGoogleDesktopClientId
+      : LUMA_CORE_CONFIG.publicGoogleClientId
+  ).trim();
   const [runtimeClientId, setRuntimeClientId] = useState<string>(buildClientId);
   const [resolvedElectronEnv, setResolvedElectronEnv] = useState<boolean>(
     () => Boolean(buildClientId) || !window.lumaDesktop?.getOAuthClientId
@@ -73,10 +78,12 @@ export const GoogleSignInAction: React.FC<GoogleSignInActionProps> = ({
     if (resolvedElectronEnv && !clientId && !hasLoggedMissingClientId) {
       hasLoggedMissingClientId = true;
       console.error(
-        '[Luma Auth] Falta la variable de entorno import.meta.env.VITE_GOOGLE_CLIENT_ID. Configúrala para habilitar el inicio de sesión con Google.'
+        isElectronNativeOAuth
+          ? '[Luma Auth] Falta configurar el Client ID de Google (Aplicación de escritorio) para habilitar el inicio de sesión.'
+          : '[Luma Auth] Falta configurar VITE_GOOGLE_CLIENT_ID para habilitar el inicio de sesión con Google.'
       );
     }
-  }, [clientId, resolvedElectronEnv]);
+  }, [clientId, resolvedElectronEnv, isElectronNativeOAuth]);
 
   useEffect(() => {
     const onUp = () => setIsOnline(true);
@@ -96,9 +103,7 @@ export const GoogleSignInAction: React.FC<GoogleSignInActionProps> = ({
     }
 
     if (!clientId) {
-      console.error(
-        '[Luma Auth] No se puede iniciar sesión porque import.meta.env.VITE_GOOGLE_CLIENT_ID no está configurado.'
-      );
+      console.error('[Luma Auth] No se puede iniciar sesión porque falta el Client ID de Google.');
       setAuthError(UNAVAILABLE_LOGIN_MESSAGE);
       return;
     }
@@ -116,7 +121,6 @@ export const GoogleSignInAction: React.FC<GoogleSignInActionProps> = ({
     }
   };
 
-  const isElectronNativeOAuth = Boolean(window.lumaDesktop?.oauthGoogle);
   const missingClientIdNotice = resolvedElectronEnv && !clientId ? UNAVAILABLE_LOGIN_MESSAGE : null;
   const displayError =
     authError || missingClientIdNotice || (!isElectronNativeOAuth && !gisReady ? gisError : null);

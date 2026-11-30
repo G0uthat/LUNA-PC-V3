@@ -361,6 +361,34 @@ export async function ensureLumaDriveWorkspace(params: {
     }
   }
 
+  // 6. Locate existing LUMA/luma-profile.json if already present (do NOT create or overwrite before download+merge!)
+  let profileFileId: string | undefined;
+  let profileWebViewLink: string | undefined;
+  if (!params.explicitRootFolderId && sameAccount && cached?.profileFileId) {
+    const meta = await getDriveFileMetadata(cached.profileFileId);
+    if (meta) {
+      profileFileId = meta.id;
+      profileWebViewLink = meta.webViewLink ?? cached.profileWebViewLink;
+    }
+  }
+  if (!profileFileId) {
+    const foundProfile =
+      (await findDriveItem({
+        parentId: rootFolderId,
+        name: 'luma-profile.json',
+        appPropertyRole: 'profile',
+      })) ??
+      (await findDriveItem({
+        name: 'luma-profile.json',
+        appPropertyRole: 'profile',
+        space: 'appDataFolder',
+      }));
+    if (foundProfile) {
+      profileFileId = foundProfile.id;
+      profileWebViewLink = foundProfile.webViewLink;
+    }
+  }
+
   const resolved: LumaDriveWorkspaceIds = {
     accountEmail: params.accountEmail,
     rootFolderId,
@@ -373,6 +401,12 @@ export async function ensureLumaDriveWorkspace(params: {
     seriesWebViewLink: fileWebUrl(seriesFileId, seriesWebViewLink),
     configFileId,
     configWebViewLink: fileWebUrl(configFileId, configWebViewLink),
+    ...(profileFileId
+      ? {
+          profileFileId,
+          profileWebViewLink: fileWebUrl(profileFileId, profileWebViewLink),
+        }
+      : {}),
     lastSyncedAt: Date.now(),
   };
 

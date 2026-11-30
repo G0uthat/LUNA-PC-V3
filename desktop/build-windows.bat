@@ -11,10 +11,10 @@ if %errorlevel% neq 0 (
   pause
   exit /b 1
 )
-if not exist ".env" if "%VITE_GOOGLE_CLIENT_ID%"=="" (
-  echo [AVISO] No se encontro desktop\.env ni la variable VITE_GOOGLE_CLIENT_ID.
+if "%VITE_GOOGLE_DESKTOP_CLIENT_ID%"=="" if "%VITE_GOOGLE_CLIENT_ID%"=="" (
+  echo [AVISO] No se detecto VITE_GOOGLE_DESKTOP_CLIENT_ID ni VITE_GOOGLE_CLIENT_ID en el entorno.
   echo         El .exe funcionara sin conexion, pero el inicio de sesion con Google
-  echo         se mostrara no disponible hasta compilar con VITE_GOOGLE_CLIENT_ID en .env.
+  echo         no estara disponible hasta definir el Client ID de Aplicacion de escritorio.
   echo.
 )
 echo [1/2] Instalando dependencias...

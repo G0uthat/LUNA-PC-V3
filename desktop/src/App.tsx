@@ -70,6 +70,7 @@ import {
   deleteDriveFile,
   downloadDriveFileResumable,
   findDriveItem,
+  getAndClearRedirectAuthError,
   getDriveAuthState,
   getDriveFileMetadata,
   listDriveFolderPage,
@@ -78,11 +79,13 @@ import {
   pickDriveBookFilesWithGooglePicker,
   pickDriveFolderWithGooglePicker,
   renameDriveFile,
+  restoreElectronDriveSession,
   ResumableDownloadController,
   signInWithGoogleDrive,
   signOutGoogleDrive,
   subscribeDriveAuth,
   translateDriveError,
+  trySilentRefreshToken,
   uploadFileResumable,
 } from './drive/googleDriveClient';
 import {
@@ -95,6 +98,14 @@ import {
   syncConfigJsonWithDrive,
   syncSeriesJsonWithDrive,
 } from './drive/lumaDriveWorkspace';
+import {
+  clearSyncTombstones,
+  hasCompletedInitialPull,
+  loadLastSyncedAt,
+  recordSyncTombstone,
+  resetInitialPullGate,
+  syncLumaProfileSession,
+} from './drive/lumaProfileSync';
 import { LiveFpsMetrics, subscribeLiveFps } from './utils/frameEngine';
 import {
   cacheCustomAvatarDataUrl,
@@ -113,6 +124,7 @@ import {
   resetCoreLocalMetadata,
   SyncButtonStatus,
   SyncStatusButton,
+  touchCurrentDeviceActivity,
   updateAccountAvatar,
   updateAccountDisplayName,
   useAuthCore,
@@ -210,6 +222,8 @@ export default function App() {
   const [breadcrumbs, setBreadcrumbs] = useState<Array<{ folderId: string; name: string }>>([]);
   const [syncQueue, setSyncQueue] = useState<SyncQueueJob[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => loadLastSyncedAt());
+  const [lastSyncError, setLastSyncError] = useState<string | null>(null);
   const [storageQuota, setStorageQuota] = useState<StorageQuotaInfo | null>(null);
 
   // Drive Modals & Toast state
@@ -231,6 +245,10 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const downloadCtrlRef = useRef<ResumableDownloadController | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const rawImportedFilesRef = useRef<Map<string, File>>(new Map());
+  const autoSyncTimerRef = useRef<number | null>(null);
+  const isDirtySinceSyncRef = useRef(false);
+  const lastFocusSyncAtRef = useRef(0);
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const driveSourcesRef = useRef(driveSources);
@@ -242,6 +260,8 @@ export default function App() {
 
   const viewport = useViewportProfile(workspace.prefs.density);
   const authSession = useAuthCore();
+  const authSessionRef = useRef(authSession);
+  authSessionRef.current = authSession;
   const [selfAvatarSrc, setSelfAvatarSrc] = useState<string | undefined>(undefined);
 
   const showToast = useCallback(
@@ -260,19 +280,37 @@ export default function App() {
     setStorageQuota(q);
   }, []);
 
-  // Sync Google Drive OAuth status with core multiplatform AuthSession (zero app restart)
+  // Show redirect OAuth error if returning from a failed mobile Google redirect
+  useEffect(() => {
+    const redirectErr = getAndClearRedirectAuthError();
+    if (redirectErr) {
+      showToast(redirectErr, 'error');
+    }
+  }, [showToast]);
+
+  // Sync Google Drive OAuth status with core multiplatform AuthSession (zero app restart; never logs out on expired access token)
   useEffect(() => {
     if (driveAuth.connected) {
-      const resolvedEmail = driveAuth.email || 'usuario@google.com';
-      if (!authSession.connected || authSession.user?.email !== resolvedEmail) {
+      const currentAuth = authSessionRef.current;
+      const resolvedEmail =
+        driveAuth.email || currentAuth.user?.email || 'usuario@google.com';
+      const hasRealEmail = Boolean(driveAuth.email);
+      if (
+        !currentAuth.connected ||
+        (hasRealEmail && currentAuth.user?.email !== resolvedEmail)
+      ) {
         connectAccountSession({
           provider: 'google',
           email: resolvedEmail,
-          name: driveAuth.name || resolvedEmail.split('@')[0] || 'Usuario Luma',
-          avatarUrl: driveAuth.picture,
+          name:
+            driveAuth.name ||
+            currentAuth.user?.name ||
+            resolvedEmail.split('@')[0] ||
+            'Usuario Luma',
+          avatarUrl: driveAuth.picture ?? currentAuth.user?.googleAvatarUrl,
         });
       }
-    } else if (authSession.connected) {
+    } else if (authSessionRef.current.connected) {
       disconnectAccountSession();
     }
   }, [
@@ -280,8 +318,6 @@ export default function App() {
     driveAuth.email,
     driveAuth.name,
     driveAuth.picture,
-    authSession.connected,
-    authSession.user?.email,
   ]);
 
   // Cache & resolve connected user's own avatar (works both online & offline)
@@ -356,9 +392,32 @@ export default function App() {
     selfAvatarSrc,
   ]);
 
-  // Live network connectivity tracker for SyncStatusButton
+  // Restore Electron session from encrypted safeStorage on boot (if online) and handle revoked tokens clearly
   useEffect(() => {
-    const onUp = () => setIsOnline(true);
+    if (!window.lumaDesktop?.silentRefreshGoogle) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    let cancelled = false;
+    void restoreElectronDriveSession().then((res) => {
+      if (cancelled) return;
+      if (!res.restored && res.errorCode === 'token_revoked' && res.errorMessage) {
+        showToast(res.errorMessage, 'error');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
+
+  // Live network connectivity tracker + automatic token renewal on reconnect
+  useEffect(() => {
+    const onUp = () => {
+      setIsOnline(true);
+      if (driveAuthRef.current.connected) {
+        void trySilentRefreshToken();
+      } else if (window.lumaDesktop?.silentRefreshGoogle) {
+        void restoreElectronDriveSession();
+      }
+    };
     const onDown = () => setIsOnline(false);
     window.addEventListener('online', onUp);
     window.addEventListener('offline', onDown);
@@ -650,12 +709,105 @@ export default function App() {
   }, []);
 
   const openDocument = useCallback(
-    (docId: string, unitIndex?: number) => {
+    async (docId: string, unitIndex?: number) => {
       const doc = workspaceRef.current.documents.find((d) => d.id === docId);
       if (!doc) return;
+
+      const hasLocalContent =
+        Boolean(doc.pdfDataUrl) ||
+        doc.chapters.length > 0 ||
+        (doc.slides?.length ?? 0) > 0 ||
+        (doc.manhwaPanels?.length ?? 0) > 0;
+
+      if (!hasLocalContent && doc.driveFileId) {
+        if (!driveAuthRef.current.connected) {
+          showToast(
+            `«${doc.title}» está en Google Drive. Inicia sesión para descargarlo en este dispositivo.`,
+            'info'
+          );
+          return;
+        }
+        showToast(`Descargando «${doc.title}» desde Google Drive...`, 'info');
+        try {
+          const ext = doc.format === 'PDF' ? '.pdf' : doc.format === 'EPUB' ? '.epub' : '.luma-doc.json';
+          const fakeDriveItem: DriveFileItem = {
+            id: doc.driveFileId,
+            name: `${doc.title}${ext}`,
+            mimeType: doc.driveMimeType || 'application/octet-stream',
+            size: doc.fileSizeBytes ?? 0,
+            modifiedTime: doc.driveModifiedTime ?? new Date().toISOString(),
+            sourceId: doc.driveSourceId ?? LUMA_LIBROS_SOURCE_ID,
+            parentFolderId: lumaWorkspaceIdsRef.current?.librosFolderId ?? '',
+            isFolder: false,
+            category: doc.format === 'PDF' ? 'pdf' : 'book',
+            downloaded: false,
+          };
+          const res = await downloadDriveFileResumable(fakeDriveItem, {
+            onProgress: () => undefined,
+          });
+          if (res.status !== 'completed') return;
+
+          let hydratedDoc: LumaDocument | null = null;
+          if (
+            fakeDriveItem.mimeType === 'application/json' ||
+            fakeDriveItem.name.toLowerCase().endsWith('.luma-doc.json')
+          ) {
+            try {
+              const parsed = JSON.parse(await res.blob.text()) as {
+                format?: string;
+                document?: LumaDocument;
+              };
+              if (parsed?.document && Array.isArray(parsed.document.chapters)) {
+                hydratedDoc = {
+                  ...parsed.document,
+                  ...doc,
+                  chapters: parsed.document.chapters,
+                  slides: parsed.document.slides,
+                  manhwaPanels: parsed.document.manhwaPanels,
+                  pdfDataUrl: parsed.document.pdfDataUrl,
+                  pdfPageCount: parsed.document.pdfPageCount ?? doc.pdfPageCount,
+                  needsRemoteDownload: false,
+                  syncState: 'synced',
+                };
+              }
+            } catch {
+              // fallback to browser file importer below
+            }
+          }
+
+          if (!hydratedDoc) {
+            const browserFile = new File([res.blob], fakeDriveItem.name, {
+              type: fakeDriveItem.mimeType,
+            });
+            const imported = await importFromBrowserFile(browserFile);
+            hydratedDoc = {
+              ...imported,
+              ...doc,
+              chapters: imported.chapters,
+              slides: imported.slides,
+              manhwaPanels: imported.manhwaPanels,
+              pdfDataUrl: imported.pdfDataUrl,
+              pdfPageCount: imported.pdfPageCount ?? doc.pdfPageCount,
+              needsRemoteDownload: false,
+              syncState: 'synced',
+            };
+          }
+
+          setWorkspace((prev) => ({
+            ...prev,
+            documents: prev.documents.map((d) => (d.id === doc.id ? hydratedDoc! : d)),
+          }));
+          void refreshStorageQuota();
+          openDocumentTabDirect(hydratedDoc, unitIndex);
+        } catch (err) {
+          showToast(translateDriveError(err), 'error');
+        }
+        return;
+      }
+
       openDocumentTabDirect(doc, unitIndex);
     },
-    [openDocumentTabDirect]
+    [openDocumentTabDirect, refreshStorageQuota, showToast]
   );
 
   const openNotebookTabDirect = useCallback(
@@ -744,68 +896,142 @@ export default function App() {
   );
 
   const provisionAndSyncLumaDrive = useCallback(
-    async (explicitEmail?: string, explicitRootFolderId?: string): Promise<LumaDriveWorkspaceIds | null> => {
+    async (
+      explicitEmail?: string,
+      explicitRootFolderId?: string,
+      options?: { refreshFolders?: boolean }
+    ): Promise<LumaDriveWorkspaceIds | null> => {
       if (!driveAuthRef.current.connected && !explicitEmail) return null;
-      const email = explicitEmail || driveAuthRef.current.email || 'usuario@google.com';
+      const email =
+        explicitEmail ||
+        driveAuthRef.current.email ||
+        authSessionRef.current.user?.email ||
+        'usuario@google.com';
       const currentWs = workspaceRef.current;
 
-      const ids = await ensureLumaDriveWorkspace({
-        accountEmail: email,
-        playlists: currentWs.playlists,
-        documents: currentWs.documents,
-        prefs: currentWs.prefs,
-        displayName: currentWs.profile.username,
-        explicitRootFolderId,
-      });
-
-      setLumaWorkspaceIds(ids);
-      lumaWorkspaceIdsRef.current = ids;
-
-      const mergedSources = mergeManagedAndLegacyDriveSources(driveSourcesRef.current, ids);
-      driveSourcesRef.current = mergedSources;
-      setDriveSources(mergedSources);
-
-      // Sync config.json & series.json cleanly without overwriting newer changes
       try {
-        const [{ remotePrefsPatch }, { mergedPlaylists, progressPatches }] = await Promise.all([
-          syncConfigJsonWithDrive({
-            ids,
-            localPrefs: currentWs.prefs,
-            displayName: currentWs.profile.username,
-          }),
-          syncSeriesJsonWithDrive({
-            ids,
-            localPlaylists: currentWs.playlists,
-            localDocuments: currentWs.documents,
-          }),
-        ]);
+        setLastSyncError(null);
+        const ids = await ensureLumaDriveWorkspace({
+          accountEmail: email,
+          playlists: currentWs.playlists,
+          documents: currentWs.documents,
+          prefs: currentWs.prefs,
+          displayName: currentWs.profile.username,
+          explicitRootFolderId,
+        });
 
-        if (remotePrefsPatch || progressPatches.size > 0 || mergedPlaylists.length !== currentWs.playlists.length) {
-          setWorkspace((prev) => ({
-            ...prev,
-            prefs: remotePrefsPatch ? { ...prev.prefs, ...remotePrefsPatch } : prev.prefs,
-            playlists: mergedPlaylists,
-            documents:
-              progressPatches.size > 0
-                ? prev.documents.map((d) => {
-                    const p = progressPatches.get(d.id);
-                    return p ? { ...d, ...p } : d;
-                  })
-                : prev.documents,
-          }));
+        setLumaWorkspaceIds(ids);
+        lumaWorkspaceIdsRef.current = ids;
+
+        const mergedSources = mergeManagedAndLegacyDriveSources(driveSourcesRef.current, ids);
+        driveSourcesRef.current = mergedSources;
+        setDriveSources(mergedSources);
+
+        // 1. Sync full luma-profile.json FIRST (download-before-write, element merge by updatedAt, devices[], notebooks & heavy books)
+        const profileResult = await syncLumaProfileSession({
+          ids,
+          workspace: workspaceRef.current,
+          rawImportedFiles: rawImportedFilesRef.current,
+        });
+
+        setLumaWorkspaceIds(profileResult.workspaceIds);
+        lumaWorkspaceIdsRef.current = profileResult.workspaceIds;
+        setLastSyncedAt(profileResult.syncedAt);
+        setLastSyncError(null);
+        isDirtySinceSyncRef.current = false;
+
+        setWorkspace((prev) => ({
+          ...prev,
+          ...profileResult.mergedWorkspacePatch,
+        }));
+
+        // 2. Also keep series.json & config.json aligned inside /LUMA
+        try {
+          const latestWs = { ...workspaceRef.current, ...profileResult.mergedWorkspacePatch };
+          const [{ remotePrefsPatch }, { mergedPlaylists, progressPatches }] = await Promise.all([
+            syncConfigJsonWithDrive({
+              ids: profileResult.workspaceIds,
+              localPrefs: latestWs.prefs,
+              displayName: latestWs.profile.username,
+            }),
+            syncSeriesJsonWithDrive({
+              ids: profileResult.workspaceIds,
+              localPlaylists: latestWs.playlists,
+              localDocuments: latestWs.documents,
+            }),
+          ]);
+
+          if (
+            remotePrefsPatch ||
+            progressPatches.size > 0 ||
+            mergedPlaylists.length !== latestWs.playlists.length
+          ) {
+            setWorkspace((prev) => ({
+              ...prev,
+              prefs: remotePrefsPatch ? { ...prev.prefs, ...remotePrefsPatch } : prev.prefs,
+              playlists: mergedPlaylists,
+              documents:
+                progressPatches.size > 0
+                  ? prev.documents.map((d) => {
+                      const p = progressPatches.get(d.id);
+                      return p ? { ...d, ...p } : d;
+                    })
+                  : prev.documents,
+            }));
+          }
+        } catch (metaErr) {
+          console.warn('[Luma Sync] Aviso no crítico al actualizar series.json/config.json:', metaErr);
         }
-      } catch {
-        // Non-fatal if metadata JSON sync temporarily fails; folder browsing still works
-      }
 
-      // Refresh Libros, Cuadernos & active legacy sources
-      for (const src of mergedSources.filter((s) => s.active)) {
-        await refreshSource(src.id);
-      }
+        // 3. Optionally refresh Drive folder file listings
+        if (options?.refreshFolders !== false) {
+          for (const src of mergedSources.filter((s) => s.active)) {
+            await refreshSource(src.id);
+          }
+        }
 
-      return ids;
+        return profileResult.workspaceIds;
+      } catch (err) {
+        const friendly = translateDriveError(err);
+        console.error('[Luma Sync] Error al sincronizar:', friendly, err);
+        setLastSyncError(friendly);
+        throw err instanceof Error ? err : new Error(friendly);
+      }
     },
     [refreshSource]
+  );
+
+  const runSilentBackgroundSync = useCallback(
+    async (reason: string) => {
+      if (!driveAuthRef.current.connected || !navigator.onLine) return;
+      if (!hydrated) return;
+      console.info(`[Luma Sync] Sincronización automática (${reason})...`);
+      setIsSyncing(true);
+      try {
+        await provisionAndSyncLumaDrive(undefined, undefined, { refreshFolders: false });
+      } catch (err) {
+        console.warn(`[Luma Sync] Falló sincronización automática (${reason}):`, err);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [hydrated, provisionAndSyncLumaDrive]
+  );
+
+  const scheduleQuickProfileSync = useCallback(
+    (delayMs = 800, reason = 'cambio de cuenta/dispositivo') => {
+      isDirtySinceSyncRef.current = true;
+      if (autoSyncTimerRef.current) {
+        window.clearTimeout(autoSyncTimerRef.current);
+      }
+      autoSyncTimerRef.current = window.setTimeout(() => {
+        const policy = workspaceRef.current.prefs.driveSyncPolicy ?? 'wifi_only';
+        if (driveAuthRef.current.connected && canAutoSyncNow(policy)) {
+          void runSilentBackgroundSync(reason);
+        }
+      }, delayMs);
+    },
+    [runSilentBackgroundSync]
   );
 
   const refreshAllSources = useCallback(async () => {
@@ -822,15 +1048,27 @@ export default function App() {
     const auth = await signInWithGoogleDrive();
     setDriveAuth(auth);
     driveAuthRef.current = auth;
+    setIsSyncing(true);
     try {
       await provisionAndSyncLumaDrive(auth.email);
-      showToast(`LUMA en tu Drive listo (${auth.email || 'cuenta activa'}).`, 'success');
+      showToast(`LUMA sincronizado en tu Drive (${auth.email || 'cuenta activa'}).`, 'success');
     } catch (err) {
-      showToast(translateDriveError(err), 'error');
+      const friendly = translateDriveError(err);
+      setLastSyncError(friendly);
+      showToast(friendly, 'error');
+    } finally {
+      setIsSyncing(false);
     }
   }, [provisionAndSyncLumaDrive, showToast]);
 
   const handleSignOutDrive = useCallback(() => {
+    if (autoSyncTimerRef.current) {
+      window.clearTimeout(autoSyncTimerRef.current);
+      autoSyncTimerRef.current = null;
+    }
+    resetInitialPullGate();
+    isDirtySinceSyncRef.current = false;
+    setLastSyncError(null);
     signOutGoogleDrive();
     disconnectAccountSession();
     setFilesBySource({});
@@ -844,6 +1082,15 @@ export default function App() {
   }, [handleSignInDrive]);
 
   const handleWipeLocalAndDisconnect = useCallback(async () => {
+    if (autoSyncTimerRef.current) {
+      window.clearTimeout(autoSyncTimerRef.current);
+      autoSyncTimerRef.current = null;
+    }
+    resetInitialPullGate();
+    clearSyncTombstones();
+    isDirtySinceSyncRef.current = false;
+    setLastSyncedAt(null);
+    setLastSyncError(null);
     signOutGoogleDrive();
     await clearAllCachedDriveFiles();
     await clearAllCachedAvatars();
@@ -1609,6 +1856,129 @@ export default function App() {
     }
   }, [syncNotebookToDrive]);
 
+  // Initial pull-first sync on OAuth redirect restore or initial hydrated connection
+  useEffect(() => {
+    if (!hydrated || !driveAuth.connected || !isOnline) return;
+    const email = driveAuth.email || authSession.user?.email || 'google';
+    if (hasCompletedInitialPull(email)) return;
+    void runSilentBackgroundSync('inicio de sesión / restauración');
+  }, [hydrated, driveAuth.connected, driveAuth.email, authSession.user?.email, isOnline, runSilentBackgroundSync]);
+
+  // Debounced (~2.5s) automatic sync when workspace data changes after initial pull
+  useEffect(() => {
+    if (!hydrated || !driveAuth.connected || !isOnline) return;
+    const email = driveAuth.email || authSession.user?.email || 'google';
+    if (!hasCompletedInitialPull(email)) return;
+    const policy = workspace.prefs.driveSyncPolicy ?? 'wifi_only';
+    if (!canAutoSyncNow(policy)) return;
+
+    isDirtySinceSyncRef.current = true;
+    if (autoSyncTimerRef.current) {
+      window.clearTimeout(autoSyncTimerRef.current);
+    }
+    autoSyncTimerRef.current = window.setTimeout(() => {
+      void runSilentBackgroundSync('auto-guardado debounced');
+    }, 2500);
+
+    return () => {
+      if (autoSyncTimerRef.current) {
+        window.clearTimeout(autoSyncTimerRef.current);
+      }
+    };
+  }, [
+    hydrated,
+    driveAuth.connected,
+    driveAuth.email,
+    authSession.user?.email,
+    isOnline,
+    workspace.documents,
+    workspace.notebooks,
+    workspace.playlists,
+    workspace.highlights,
+    workspace.bookmarks,
+    workspace.prefs,
+    runSilentBackgroundSync,
+  ]);
+
+  // Re-query Drive on focus/visibility return, flush on hide/close, and keep device lastActive fresh every 3 min
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        const policy = workspaceRef.current.prefs.driveSyncPolicy ?? 'wifi_only';
+        if (
+          driveAuthRef.current.connected &&
+          navigator.onLine &&
+          canAutoSyncNow(policy) &&
+          hasCompletedInitialPull(driveAuthRef.current.email || authSessionRef.current.user?.email || 'google') &&
+          isDirtySinceSyncRef.current
+        ) {
+          if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
+          void runSilentBackgroundSync('visibilitychange hidden');
+        }
+        return;
+      }
+
+      if (document.visibilityState === 'visible') {
+        touchCurrentDeviceActivity();
+        if (!driveAuthRef.current.connected || !navigator.onLine) return;
+        const now = Date.now();
+        if (now - lastFocusSyncAtRef.current < 5000) return;
+        lastFocusSyncAtRef.current = now;
+        void trySilentRefreshToken().then(() => {
+          const policy = workspaceRef.current.prefs.driveSyncPolicy ?? 'wifi_only';
+          if (canAutoSyncNow(policy)) {
+            void runSilentBackgroundSync('visibilitychange visible');
+          }
+        });
+      }
+    };
+
+    const onWindowFocus = () => {
+      touchCurrentDeviceActivity();
+      if (!driveAuthRef.current.connected || !navigator.onLine) return;
+      const now = Date.now();
+      if (now - lastFocusSyncAtRef.current < 8000) return;
+      lastFocusSyncAtRef.current = now;
+      void trySilentRefreshToken().then(() => {
+        const policy = workspaceRef.current.prefs.driveSyncPolicy ?? 'wifi_only';
+        if (canAutoSyncNow(policy)) {
+          void runSilentBackgroundSync('focus');
+        }
+      });
+    };
+
+    const onPageHide = () => {
+      const policy = workspaceRef.current.prefs.driveSyncPolicy ?? 'wifi_only';
+      if (
+        driveAuthRef.current.connected &&
+        navigator.onLine &&
+        canAutoSyncNow(policy) &&
+        hasCompletedInitialPull(driveAuthRef.current.email || authSessionRef.current.user?.email || 'google') &&
+        isDirtySinceSyncRef.current
+      ) {
+        void runSilentBackgroundSync('pagehide');
+      }
+    };
+
+    const heartbeatId = window.setInterval(() => {
+      touchCurrentDeviceActivity();
+      const policy = workspaceRef.current.prefs.driveSyncPolicy ?? 'wifi_only';
+      if (driveAuthRef.current.connected && navigator.onLine && canAutoSyncNow(policy)) {
+        void runSilentBackgroundSync('heartbeat 3m');
+      }
+    }, 180_000);
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.clearInterval(heartbeatId);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [runSilentBackgroundSync]);
+
   // Automatically flush offline queue when internet returns (respecting Wi-Fi policy)
   useEffect(() => {
     const onOnline = () => {
@@ -1629,10 +1999,15 @@ export default function App() {
       return;
     }
     setIsSyncing(true);
+    setLastSyncError(null);
     try {
       await flushSyncQueue();
       await refreshAllSources();
       showToast('Sincronización con Google Drive completada.', 'success');
+    } catch (err) {
+      const friendly = translateDriveError(err);
+      setLastSyncError(friendly);
+      showToast(`Error al sincronizar: ${friendly}`, 'error');
     } finally {
       setIsSyncing(false);
     }
@@ -1766,12 +2141,23 @@ export default function App() {
 
   const appendImportedDocs = (docs: LumaDocument[], rawFiles?: File[]) => {
     if (docs.length === 0) return;
-    setWorkspace((prev) => ({ ...prev, documents: [...docs, ...prev.documents] }));
-    openDocumentTabDirect(docs[0]);
+    const now = Date.now();
+    const stampedDocs = docs.map((d, idx) => {
+      const raw = rawFiles?.[idx];
+      if (raw) {
+        rawImportedFilesRef.current.set(d.id, raw);
+      }
+      return {
+        ...d,
+        updatedAt: d.updatedAt ?? now,
+      };
+    });
+    setWorkspace((prev) => ({ ...prev, documents: [...stampedDocs, ...prev.documents] }));
+    openDocumentTabDirect(stampedDocs[0]);
     if (driveSourcesRef.current.some((s) => s.active && s.managedRole === 'libros')) {
       setPendingSaveDest({
         kind: 'files',
-        files: docs.map((doc, idx) => ({ doc, rawFile: rawFiles?.[idx] })),
+        files: stampedDocs.map((doc, idx) => ({ doc, rawFile: rawFiles?.[idx] })),
       });
     }
   };
@@ -1822,9 +2208,18 @@ export default function App() {
   };
 
   const handleUpdateDocument = (docId: string, updater: (doc: LumaDocument) => LumaDocument) => {
+    const now = Date.now();
     setWorkspace((prev) => ({
       ...prev,
-      documents: prev.documents.map((d) => (d.id === docId ? updater(d) : d)),
+      documents: prev.documents.map((d) => {
+        if (d.id !== docId) return d;
+        const next = updater(d);
+        return {
+          ...next,
+          updatedAt: now,
+          ...(next.pinned !== d.pinned ? { pinnedUpdatedAt: now } : {}),
+        };
+      }),
     }));
   };
 
@@ -1845,15 +2240,18 @@ export default function App() {
   };
 
   const handleAddHighlight = (item: Omit<HighlightNote, 'id' | 'createdAt'>) => {
+    const now = Date.now();
     const created: HighlightNote = {
       ...item,
-      id: `hl_${Date.now().toString(36)}`,
-      createdAt: Date.now(),
+      id: `hl_${now.toString(36)}`,
+      createdAt: now,
+      updatedAt: now,
     };
     setWorkspace((prev) => ({ ...prev, highlights: [created, ...prev.highlights] }));
   };
 
   const handleDeleteHighlight = (id: string) => {
+    recordSyncTombstone('highlights', id);
     setWorkspace((prev) => ({
       ...prev,
       highlights: prev.highlights.filter((h) => h.id !== id),
@@ -1866,17 +2264,20 @@ export default function App() {
         (b) => b.documentId === docId && b.unitIndex === unitIndex
       );
       if (exists) {
+        recordSyncTombstone('bookmarks', exists.id);
         return { ...prev, bookmarks: prev.bookmarks.filter((b) => b.id !== exists.id) };
       }
+      const now = Date.now();
       return {
         ...prev,
         bookmarks: [
           {
-            id: `bm_${Date.now().toString(36)}`,
+            id: `bm_${now.toString(36)}`,
             documentId: docId,
             unitIndex,
             label,
-            createdAt: Date.now(),
+            createdAt: now,
+            updatedAt: now,
           },
           ...prev.bookmarks,
         ],
@@ -2104,7 +2505,7 @@ export default function App() {
       ? 'syncing'
       : !isOnline
         ? 'offline'
-        : activeConflict
+        : activeConflict || Boolean(lastSyncError)
           ? 'error'
           : hasPendingSync
             ? 'pending'
@@ -2115,6 +2516,9 @@ export default function App() {
       connected={driveAuth.connected}
       status={syncButtonStatus}
       pendingCount={syncQueue.length}
+      lastSyncedAt={lastSyncedAt}
+      errorMessage={lastSyncError}
+      tokenNeedsRenewal={driveAuth.tokenNeedsRenewal}
       compact={compact}
       onSyncNow={() => void handleSyncNow()}
       onOpenAccount={() => openAccountHub('profile')}
@@ -2354,20 +2758,35 @@ export default function App() {
                   onCreateNotebookFromTemplate={handleCreateNotebook}
                   onImportFiles={handleImportFiles}
                   onTogglePinDocument={(docId) =>
-                    handleUpdateDocument(docId, (d) => ({ ...d, pinned: !d.pinned }))
+                    handleUpdateDocument(docId, (d) => ({
+                      ...d,
+                      pinned: !d.pinned,
+                      pinnedUpdatedAt: Date.now(),
+                    }))
                   }
                   onDeleteDocument={(docId) => {
+                    const targetDoc = workspaceRef.current.documents.find((d) => d.id === docId);
+                    recordSyncTombstone('documents', docId);
+                    if (targetDoc?.driveFileId) {
+                      recordSyncTombstone('documents', targetDoc.driveFileId);
+                    }
                     setWorkspace((prev) => ({
                       ...prev,
                       documents: prev.documents.filter((d) => d.id !== docId),
                       playlists: prev.playlists.map((p) => ({
                         ...p,
                         documentIds: p.documentIds.filter((id) => id !== docId),
+                        updatedAt: Date.now(),
                       })),
                     }));
                     closeTab(`doc_${docId}`);
                   }}
                   onDeleteNotebook={(nbId) => {
+                    const targetNb = workspaceRef.current.notebooks.find((n) => n.id === nbId);
+                    recordSyncTombstone('notebooks', nbId);
+                    if (targetNb?.driveFileId) {
+                      recordSyncTombstone('notebooks', targetNb.driveFileId);
+                    }
                     setWorkspace((prev) => ({
                       ...prev,
                       notebooks: prev.notebooks.filter((n) => n.id !== nbId),
@@ -2377,11 +2796,12 @@ export default function App() {
                   }}
                   onCreateSaga={(name, description, accentColor) => {
                     const id = `pl_${Date.now().toString(36)}`;
+                    const now = Date.now();
                     setWorkspace((prev) => ({
                       ...prev,
                       playlists: [
                         ...prev.playlists,
-                        { id, name, description, accentColor, documentIds: [], createdAt: Date.now() },
+                        { id, name, description, accentColor, documentIds: [], createdAt: now, updatedAt: now },
                       ],
                     }));
                     setSelectedSagaId(id);
@@ -2397,6 +2817,7 @@ export default function App() {
                           documentIds: exists
                             ? p.documentIds.filter((id) => id !== docId)
                             : [...p.documentIds, docId],
+                          updatedAt: Date.now(),
                         };
                       }),
                     }));
@@ -2505,6 +2926,8 @@ export default function App() {
         driveSources={driveSources}
         lumaWorkspaceIds={lumaWorkspaceIds}
         isSyncingDrive={isSyncing}
+        lastSyncedAt={lastSyncedAt}
+        syncError={lastSyncError}
         storageQuota={storageQuota}
         pendingSyncCount={syncQueue.length}
         onClose={() => setSettingsOpen(false)}
@@ -2540,14 +2963,34 @@ export default function App() {
           <MyAccountView
             session={authSession}
             resolvedAvatarSrc={selfAvatarSrc}
+            isSyncing={isSyncing}
+            lastSyncedAt={lastSyncedAt}
+            syncError={lastSyncError}
+            tokenNeedsRenewal={driveAuth.tokenNeedsRenewal}
+            onSyncNow={() => void handleSyncNow()}
             onSignInGoogle={handleCoreSignInGoogle}
             onSignOut={handleSignOutDrive}
             onWipeLocalAndDisconnect={handleWipeLocalAndDisconnect}
-            onUpdateDisplayName={updateAccountDisplayName}
-            onUpdateAvatar={(dataUrl) => updateAccountAvatar(dataUrl)}
-            onResetAvatarToGoogle={resetAccountAvatarToGoogle}
-            onRenameDevice={renameConnectedDevice}
-            onRemoveDevice={removeConnectedDevice}
+            onUpdateDisplayName={(name) => {
+              updateAccountDisplayName(name);
+              scheduleQuickProfileSync(700, 'cambio de nombre');
+            }}
+            onUpdateAvatar={(dataUrl) => {
+              updateAccountAvatar(dataUrl);
+              scheduleQuickProfileSync(700, 'cambio de avatar');
+            }}
+            onResetAvatarToGoogle={() => {
+              resetAccountAvatarToGoogle();
+              scheduleQuickProfileSync(700, 'restaurar avatar Google');
+            }}
+            onRenameDevice={(deviceId, name) => {
+              renameConnectedDevice(deviceId, name);
+              scheduleQuickProfileSync(700, 'renombrar dispositivo');
+            }}
+            onRemoveDevice={(deviceId) => {
+              removeConnectedDevice(deviceId);
+              scheduleQuickProfileSync(700, 'eliminar dispositivo');
+            }}
           />
         }
       />
@@ -2674,12 +3117,18 @@ export default function App() {
                     showToast('Copia local eliminada (sigue disponible en Google Drive).', 'info');
                   });
                 } else if (contextTarget.kind === 'local_doc') {
+                  const targetDoc = workspaceRef.current.documents.find((d) => d.id === contextTarget.id);
+                  recordSyncTombstone('documents', contextTarget.id);
+                  if (targetDoc?.driveFileId) recordSyncTombstone('documents', targetDoc.driveFileId);
                   setWorkspace((prev) => ({
                     ...prev,
                     documents: prev.documents.filter((d) => d.id !== contextTarget.id),
                   }));
                   closeTab(`doc_${contextTarget.id}`);
                 } else if (contextTarget.kind === 'local_notebook') {
+                  const targetNb = workspaceRef.current.notebooks.find((n) => n.id === contextTarget.id);
+                  recordSyncTombstone('notebooks', contextTarget.id);
+                  if (targetNb?.driveFileId) recordSyncTombstone('notebooks', targetNb.driveFileId);
                   setWorkspace((prev) => ({
                     ...prev,
                     notebooks: prev.notebooks.filter((n) => n.id !== contextTarget.id),

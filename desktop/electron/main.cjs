@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, screen, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -20,52 +20,21 @@ if (fs.existsSync(portableFlagPath)) {
 const isDev = !app.isPackaged;
 const WORKSPACE_FILE = () => path.join(app.getPath('userData'), 'luma-workspace-v1.json');
 const BOUNDS_FILE = () => path.join(app.getPath('userData'), 'luma-window-bounds.json');
+const OAUTH_SESSION_FILE = () => path.join(app.getPath('userData'), 'luma-oauth-session.enc');
 
-function getRuntimeEnvValue(key) {
-  const fromProcess = (process.env[key] || '').trim();
-  if (fromProcess) return fromProcess;
-
-  const candidateFiles = [
-    path.join(exeDir, '.env'),
-    path.join(exeDir, '.env.txt'),
-    path.join(app.getPath('userData'), '.env'),
-    path.join(app.getPath('userData'), '.env.txt'),
-    ...(isDev ? [path.join(__dirname, '..', '.env'), path.join(__dirname, '..', '..', '.env')] : []),
-  ];
-  for (const filePath of candidateFiles) {
-    try {
-      if (!fs.existsSync(filePath)) continue;
-      const content = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-      const lines = content.split(/\r?\n/);
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
-        const eqIdx = line.indexOf('=');
-        if (eqIdx <= 0) continue;
-        const k = line.slice(0, eqIdx).trim();
-        if (k !== key) continue;
-        const rawVal = line.slice(eqIdx + 1).trim();
-        const unquoted = rawVal.replace(/^(['"])(.*)\1$/, '$2').trim();
-        if (unquoted) return unquoted;
-      }
-    } catch {
-      // ignore unreadable .env file
-    }
-  }
-  return '';
-}
+// Client ID público de tipo "Aplicación de escritorio" en Google Cloud Console (NO usar client_secret).
+// Se lee de variables de entorno de compilación o puede pegarse en DEFAULT_GOOGLE_DESKTOP_CLIENT_ID.
+const DEFAULT_GOOGLE_DESKTOP_CLIENT_ID = '';
+const GOOGLE_DESKTOP_CLIENT_ID = (
+  process.env.GOOGLE_DESKTOP_CLIENT_ID ||
+  process.env.VITE_GOOGLE_DESKTOP_CLIENT_ID ||
+  process.env.VITE_GOOGLE_CLIENT_ID ||
+  DEFAULT_GOOGLE_DESKTOP_CLIENT_ID
+).trim();
 
 let mainWindow = null;
-let pendingProtocolAuth = null;
-
-// Registrar el protocolo personalizado luma:// (luma://auth)
-if (process.defaultApp) {
-  if (process.argv.length >= 2) {
-    app.setAsDefaultProtocolClient('luma', process.execPath, [path.resolve(process.argv[1])]);
-  }
-} else {
-  app.setAsDefaultProtocolClient('luma');
-}
+let inMemoryGoogleRefreshToken = '';
+let inMemoryRefreshClientId = '';
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -145,20 +114,6 @@ function createWindow() {
   });
   mainWindow.on('close', () => saveWindowBounds(mainWindow));
 
-  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
-    if (typeof navigationUrl === 'string' && navigationUrl.startsWith('luma://')) {
-      event.preventDefault();
-      void handleLumaProtocolUrl(navigationUrl);
-    }
-  });
-
-  mainWindow.webContents.on('will-redirect', (event, redirectUrl) => {
-    if (typeof redirectUrl === 'string' && redirectUrl.startsWith('luma://')) {
-      event.preventDefault();
-      void handleLumaProtocolUrl(redirectUrl);
-    }
-  });
-
   if (isDev && process.env.VITE_DEV_SERVER_URL) {
     mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
   } else if (isDev) {
@@ -168,34 +123,13 @@ function createWindow() {
   }
 }
 
-app.on('second-instance', (_event, commandLine) => {
+app.on('second-instance', () => {
   focusMainWindow();
-  const deepLink = Array.isArray(commandLine)
-    ? commandLine.find((arg) => typeof arg === 'string' && arg.startsWith('luma://'))
-    : null;
-  if (deepLink) {
-    void handleLumaProtocolUrl(deepLink);
-  }
-});
-
-app.on('open-url', (event, url) => {
-  event.preventDefault();
-  focusMainWindow();
-  if (typeof url === 'string' && url.startsWith('luma://')) {
-    void handleLumaProtocolUrl(url);
-  }
 });
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
   createWindow();
-
-  const initialDeepLink = process.argv.find(
-    (arg) => typeof arg === 'string' && arg.startsWith('luma://')
-  );
-  if (initialDeepLink) {
-    void handleLumaProtocolUrl(initialDeepLink);
-  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -357,7 +291,7 @@ function readJsonBody(req, maxBytes = 64 * 1024) {
   });
 }
 
-async function listenLoopbackServer(handler, ports = [53682, 53683, 53684]) {
+async function listenPickerLoopbackServer(handler, ports = [53682, 53683, 53684]) {
   for (const port of ports) {
     const server = http.createServer(handler);
     try {
@@ -377,13 +311,110 @@ async function listenLoopbackServer(handler, ports = [53682, 53683, 53684]) {
       }
     }
   }
-  throw new Error('No se pudo abrir el puerto local 53682 para iniciar sesión con Google.');
+  throw new Error('No se pudo abrir un puerto local en 127.0.0.1 para Google Picker.');
 }
 
 function focusMainWindow() {
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
+  }
+}
+
+function isNetworkFailureError(err) {
+  const code = String(err?.code || err?.cause?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ENETUNREACH' ||
+    code === 'EHOSTUNREACH' ||
+    msg.includes('fetch failed') ||
+    msg.includes('network')
+  );
+}
+
+function saveEncryptedRefreshSession({ refreshToken, clientId }) {
+  if (!refreshToken || !clientId) return;
+  inMemoryGoogleRefreshToken = String(refreshToken);
+  inMemoryRefreshClientId = String(clientId);
+
+  if (!safeStorage.isEncryptionAvailable()) {
+    console.warn(
+      '[Luma Auth] safeStorage no está disponible en este sistema; el refresh token solo se conservará en memoria durante esta sesión.'
+    );
+    try {
+      if (fs.existsSync(OAUTH_SESSION_FILE())) {
+        fs.unlinkSync(OAUTH_SESSION_FILE());
+      }
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    const encryptedBuffer = safeStorage.encryptString(
+      JSON.stringify({
+        refreshToken: inMemoryGoogleRefreshToken,
+        clientId: inMemoryRefreshClientId,
+      })
+    );
+    fs.writeFileSync(OAUTH_SESSION_FILE(), encryptedBuffer, { mode: 0o600 });
+  } catch (err) {
+    console.error('[Luma Auth] No se pudo cifrar y guardar el refresh token con safeStorage:', err);
+  }
+}
+
+function loadEncryptedRefreshSession() {
+  if (inMemoryGoogleRefreshToken && inMemoryRefreshClientId) {
+    return {
+      refreshToken: inMemoryGoogleRefreshToken,
+      clientId: inMemoryRefreshClientId,
+    };
+  }
+
+  const sessionPath = OAUTH_SESSION_FILE();
+  if (!fs.existsSync(sessionPath) || !safeStorage.isEncryptionAvailable()) {
+    return null;
+  }
+
+  try {
+    const encryptedBuffer = fs.readFileSync(sessionPath);
+    const decrypted = safeStorage.decryptString(encryptedBuffer);
+    const parsed = JSON.parse(decrypted);
+    const refreshToken = typeof parsed?.refreshToken === 'string' ? parsed.refreshToken.trim() : '';
+    const clientId = typeof parsed?.clientId === 'string' ? parsed.clientId.trim() : '';
+    if (!refreshToken) {
+      clearEncryptedRefreshSession();
+      return null;
+    }
+    inMemoryGoogleRefreshToken = refreshToken;
+    inMemoryRefreshClientId = clientId || GOOGLE_DESKTOP_CLIENT_ID;
+    return {
+      refreshToken: inMemoryGoogleRefreshToken,
+      clientId: inMemoryRefreshClientId,
+    };
+  } catch {
+    clearEncryptedRefreshSession();
+    return null;
+  }
+}
+
+function clearEncryptedRefreshSession() {
+  inMemoryGoogleRefreshToken = '';
+  inMemoryRefreshClientId = '';
+  try {
+    const sessionPath = OAUTH_SESSION_FILE();
+    if (fs.existsSync(sessionPath)) {
+      fs.unlinkSync(sessionPath);
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -396,7 +427,6 @@ function createPkcePair() {
 async function exchangeGoogleAuthorizationCode({
   code,
   clientId,
-  clientSecret,
   redirectUri,
   codeVerifier,
 }) {
@@ -407,126 +437,200 @@ async function exchangeGoogleAuthorizationCode({
     grant_type: 'authorization_code',
     code_verifier: codeVerifier,
   });
-  if (clientSecret) {
-    params.set('client_secret', clientSecret);
+
+  let tokenRes;
+  try {
+    tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+    });
+  } catch (err) {
+    if (isNetworkFailureError(err)) {
+      throw new Error('network_error: Sin conexión a internet. Revisa tu red e inténtalo de nuevo.');
+    }
+    throw new Error('No se pudo conectar con Google para validar el inicio de sesión.');
   }
 
-  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: params.toString(),
-  });
   const data = await tokenRes.json().catch(() => ({}));
   if (!tokenRes.ok || !data.access_token) {
     const codeStr = data.error || `http_${tokenRes.status}`;
-    const descStr = data.error_description || 'No se pudo intercambiar el código de autorización con Google.';
+    const descStr =
+      data.error_description || 'No se pudo intercambiar el código de autorización con Google.';
     throw new Error(`${codeStr}: ${descStr}`);
   }
+
+  if (data.refresh_token) {
+    saveEncryptedRefreshSession({
+      refreshToken: String(data.refresh_token),
+      clientId,
+    });
+  }
+
   return {
     accessToken: String(data.access_token),
     expiresIn: Number(data.expires_in) || 3500,
   };
 }
 
-async function handleLumaProtocolUrl(rawUrl) {
-  let parsed;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return;
-  }
-  const routeTarget = (parsed.hostname || parsed.pathname.replace(/^\/+/, '')).toLowerCase();
-  if (
-    parsed.protocol !== 'luma:' ||
-    (routeTarget !== 'auth' && routeTarget !== 'callback' && routeTarget !== 'oauth')
-  ) {
-    return;
-  }
-
-  const active = pendingProtocolAuth;
-  if (!active) return;
-
-  const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
-  const getParam = (k) => parsed.searchParams.get(k) || hashParams.get(k) || '';
-
-  const state = getParam('state');
-  if (!state || state !== active.state) {
-    active.fail(new Error('No se pudo validar el parámetro state del callback luma://auth.'));
-    return;
-  }
-
-  const errCode = getParam('error');
-  const errDesc = getParam('error_description');
-  if (errCode) {
-    active.fail(new Error(`${errCode}${errDesc ? `: ${errDesc}` : ''}`));
-    return;
-  }
-
-  const accessToken = getParam('access_token');
-  if (accessToken) {
-    const expiresIn = Number(getParam('expires_in') || 3500) || 3500;
-    active.succeed({ accessToken, expiresIn });
-    return;
-  }
-
-  const code = getParam('code');
-  if (code) {
-    try {
-      const tokens = await exchangeGoogleAuthorizationCode({
-        code,
-        clientId: active.clientId,
-        clientSecret: active.clientSecret,
-        redirectUri: active.redirectUri,
-        codeVerifier: active.codeVerifier,
-      });
-      active.succeed(tokens);
-    } catch (err) {
-      active.fail(err);
-    }
-    return;
-  }
-
-  active.fail(new Error('El callback luma://auth no incluyó token ni código de autorización.'));
+function renderOAuthCallbackPage({ title, message, success }) {
+  const badgeColor = success ? '#1F7A4C' : '#B42318';
+  const badgeBg = success ? '#ECFDF3' : '#FEF3F2';
+  const badgeLabel = success ? 'Conectado' : 'Aviso';
+  return `<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Luma — Google Drive</title>
+</head>
+<body style="font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#FBF6EC;color:#1F2430;padding:24px;">
+  <div style="background:#FFFFFF;border:1px solid #E6DEC8;border-radius:20px;padding:28px;max-width:440px;width:100%;text-align:center;box-shadow:0 14px 40px rgba(15,30,58,0.08);">
+    <div style="display:inline-block;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:600;color:${badgeColor};background:${badgeBg};margin-bottom:12px;">${badgeLabel}</div>
+    <h2 style="font-size:19px;margin:0 0 8px;">${escapeHtml(title)}</h2>
+    <p style="font-size:14px;color:#5C6475;line-height:1.5;margin:0;">${escapeHtml(message)}</p>
+  </div>
+</body>
+</html>`;
 }
 
 ipcMain.handle('luma:get-oauth-client-id', () => {
-  return (
-    getRuntimeEnvValue('VITE_GOOGLE_CLIENT_ID') ||
-    getRuntimeEnvValue('GOOGLE_DESKTOP_CLIENT_ID') ||
-    ''
-  );
+  return GOOGLE_DESKTOP_CLIENT_ID || loadEncryptedRefreshSession()?.clientId || '';
 });
 
-// Native Google OAuth via system browser + luma://auth handler & official Desktop loopback (127.0.0.1 + PKCE)
+ipcMain.handle('luma:oauth-google-silent', async () => {
+  const savedSession = loadEncryptedRefreshSession();
+  const refreshToken = savedSession?.refreshToken || '';
+  const clientId = savedSession?.clientId || GOOGLE_DESKTOP_CLIENT_ID;
+
+  if (!refreshToken) {
+    return {
+      ok: false,
+      errorCode: 'no_session',
+      message: 'No hay una sesión de Google guardada en este dispositivo.',
+    };
+  }
+  if (!clientId) {
+    return {
+      ok: false,
+      errorCode: 'missing_client_id',
+      message: 'Falta configurar el Client ID de Aplicación de escritorio.',
+    };
+  }
+
+  const params = new URLSearchParams({
+    client_id: clientId,
+    refresh_token: refreshToken,
+    grant_type: 'refresh_token',
+  });
+
+  let res;
+  try {
+    res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+    });
+  } catch (err) {
+    if (isNetworkFailureError(err)) {
+      return {
+        ok: false,
+        errorCode: 'network_error',
+        message: 'Sin conexión a internet. Revisa tu red para renovar la sesión.',
+      };
+    }
+    return {
+      ok: false,
+      errorCode: 'refresh_failed',
+      message: 'No se pudo conectar con Google para renovar la sesión.',
+    };
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    const errCode = String(data.error || '').toLowerCase();
+    const errDesc = String(data.error_description || '').toLowerCase();
+    if (
+      errCode === 'invalid_grant' ||
+      errDesc.includes('revoked') ||
+      errDesc.includes('expired')
+    ) {
+      clearEncryptedRefreshSession();
+      return {
+        ok: false,
+        errorCode: 'token_revoked',
+        message: 'Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.',
+      };
+    }
+    return {
+      ok: false,
+      errorCode: 'refresh_failed',
+      message: data.error_description || 'No se pudo renovar el token de acceso de Google.',
+    };
+  }
+
+  if (data.refresh_token) {
+    saveEncryptedRefreshSession({
+      refreshToken: String(data.refresh_token),
+      clientId,
+    });
+  }
+
+  return {
+    ok: true,
+    accessToken: String(data.access_token),
+    expiresIn: Number(data.expires_in) || 3500,
+  };
+});
+
+ipcMain.handle('luma:oauth-google-signout', async () => {
+  const savedSession = loadEncryptedRefreshSession();
+  const tokenToRevoke = savedSession?.refreshToken || '';
+  clearEncryptedRefreshSession();
+
+  if (tokenToRevoke) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
+      await fetch('https://oauth2.googleapis.com/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: tokenToRevoke }).toString(),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+    } catch {
+      // Offline or already revoked; local encrypted session is already cleared
+    }
+  }
+});
+
+// OAuth 2.0 oficial para aplicaciones de escritorio: navegador del sistema + PKCE S256 + 127.0.0.1 puerto aleatorio
 ipcMain.handle('luma:oauth-google', async (_event, payload) => {
   const clientId =
     (typeof payload?.clientId === 'string' ? payload.clientId.trim() : '') ||
-    getRuntimeEnvValue('VITE_GOOGLE_CLIENT_ID') ||
-    getRuntimeEnvValue('GOOGLE_DESKTOP_CLIENT_ID');
-  const clientSecret = getRuntimeEnvValue('GOOGLE_DESKTOP_CLIENT_SECRET');
+    GOOGLE_DESKTOP_CLIENT_ID;
   const scope = typeof payload?.scope === 'string' ? payload.scope.trim() : '';
   if (!clientId || !scope) {
-    throw new Error('Falta VITE_GOOGLE_CLIENT_ID al compilar el ejecutable.');
+    throw new Error(
+      'Falta configurar el Client ID público de Google (tipo Aplicación de escritorio).'
+    );
   }
 
   const state = crypto.randomBytes(16).toString('hex');
   const pkce = createPkcePair();
-  const useDesktopPkce = Boolean(clientSecret);
   let settled = false;
   let serverRef = null;
   let timeoutId = null;
 
   return new Promise((resolve, reject) => {
     const cleanup = () => {
-      if (pendingProtocolAuth && pendingProtocolAuth.state === state) {
-        pendingProtocolAuth = null;
-      }
       if (timeoutId) {
         clearTimeout(timeoutId);
         timeoutId = null;
       }
       if (serverRef) {
         try {
+          serverRef.closeAllConnections?.();
           serverRef.close();
         } catch {
           // ignore
@@ -551,214 +655,130 @@ ipcMain.handle('luma:oauth-google', async (_event, payload) => {
       resolve(result);
     };
 
-    const listenPorts = useDesktopPkce ? [0] : [53682, 53683, 53684];
-    const startServer = async () => {
-      if (useDesktopPkce) {
-        const server = http.createServer(async (req, res) => {
-          const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-          if (reqUrl.pathname === '/favicon.ico') {
-            res.writeHead(204);
-            res.end();
-            return;
-          }
-          const reqState = reqUrl.searchParams.get('state') || '';
-          const reqErr = reqUrl.searchParams.get('error') || '';
-          const reqErrDesc = reqUrl.searchParams.get('error_description') || '';
-          const reqCode = reqUrl.searchParams.get('code') || '';
-
-          if (reqState !== state) {
-            res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-            res.end('<h1>Estado OAuth inválido.</h1>');
-            fail(new Error('No se pudo validar el estado de seguridad de OAuth.'));
-            return;
-          }
-          if (reqErr || !reqCode) {
-            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-            res.end(
-              '<!doctype html><html lang="es"><body style="font-family:system-ui;padding:32px;background:#FBF6EC;"><h2>No se completó el acceso</h2><p>Vuelve a Luma para ver el detalle.</p></body></html>'
-            );
-            fail(new Error(`${reqErr || 'access_denied'}${reqErrDesc ? `: ${reqErrDesc}` : ''}`));
-            return;
-          }
-
-          try {
-            const addr = server.address();
-            const boundPort = typeof addr === 'object' && addr ? addr.port : 0;
-            const tokens = await exchangeGoogleAuthorizationCode({
-              code: reqCode,
-              clientId,
-              clientSecret,
-              redirectUri: `http://127.0.0.1:${boundPort}`,
-              codeVerifier: pkce.verifier,
-            });
-            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-            res.end(
-              '<!doctype html><html lang="es"><body style="font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#FBF6EC;color:#1F2430;"><div style="background:#fff;border:1px solid #E6DEC8;border-radius:20px;padding:28px;max-width:420px;text-align:center;"><h2>¡Sesión iniciada en Luma!</h2><p>Ya puedes cerrar esta pestaña y volver a la aplicación.</p></div></body></html>'
-            );
-            succeed(tokens);
-          } catch (err) {
-            res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-            res.end(
-              '<!doctype html><html lang="es"><body style="font-family:system-ui;padding:32px;background:#FBF6EC;"><h2>Error al validar acceso con Google</h2><p>Vuelve a Luma para ver el detalle.</p></body></html>'
-            );
-            fail(err);
-          }
-        });
-        await new Promise((resListen, rejListen) => {
-          server.once('error', rejListen);
-          server.listen(0, '127.0.0.1', () => {
-            server.removeListener('error', rejListen);
-            resListen();
-          });
-        });
-        const addr = server.address();
-        return { server, port: typeof addr === 'object' && addr ? addr.port : 0 };
+    const server = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      if (reqUrl.pathname === '/favicon.ico') {
+        res.writeHead(204, { Connection: 'close' });
+        res.end();
+        return;
       }
-
-      return listenLoopbackServer(async (req, res) => {
-        const reqUrl = new URL(req.url || '/', 'http://localhost');
-
-        if (req.method === 'GET' && reqUrl.pathname === '/oauth/callback') {
-          const html = `<!doctype html>
-<html lang="es">
-<head>
-  <meta charset="utf-8" />
-  <title>Luma — Inicio de sesión con Google</title>
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #FBF6EC; color: #1F2430; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; }
-    .card { max-width: 440px; width: 100%; background: #FFFFFF; border: 1px solid #E6DEC8; border-radius: 20px; padding: 28px; text-align: center; box-shadow: 0 14px 40px rgba(15,30,58,0.08); }
-    h1 { font-size: 18px; margin: 0 0 8px; }
-    p { font-size: 14px; color: #5C6475; line-height: 1.5; margin: 0; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1 id="title">Completando acceso con Google...</h1>
-    <p id="msg">Espera un momento mientras conectamos Luma.</p>
-  </div>
-  <script>
-    (async () => {
-      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-      const queryParams = new URLSearchParams(window.location.search);
-      if (window.location.hash) {
-        try { history.replaceState(null, '', '/oauth/callback'); } catch {}
-      }
-      const payload = {
-        access_token: hashParams.get('access_token') || '',
-        expires_in: Number(hashParams.get('expires_in') || 3500) || 3500,
-        state: hashParams.get('state') || queryParams.get('state') || '',
-        error: hashParams.get('error') || queryParams.get('error') || '',
-        error_description: hashParams.get('error_description') || queryParams.get('error_description') || ''
-      };
-      try {
-        const resp = await fetch('/oauth/finish', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const data = await resp.json();
-        document.getElementById('title').textContent = data.ok
-          ? '¡Sesión iniciada en Luma!'
-          : 'No se pudo completar el inicio de sesión';
-        document.getElementById('msg').textContent = data.message || 'Ya puedes cerrar esta pestaña y volver a Luma.';
-      } catch {
-        document.getElementById('title').textContent = 'Error al conectar con Luma';
-        document.getElementById('msg').textContent = 'Vuelve a Luma e inténtalo de nuevo.';
-      }
-    })();
-  </script>
-</body>
-</html>`;
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end(html);
-          return;
-        }
-
-        if (req.method === 'POST' && reqUrl.pathname === '/oauth/finish') {
-          try {
-            const body = await readJsonBody(req);
-            if (body.state !== state) {
-              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-              res.end(JSON.stringify({ ok: false, message: 'Estado de seguridad inválido.' }));
-              fail(new Error('No se pudo validar el estado de seguridad de OAuth.'));
-              return;
-            }
-            if (body.error || !body.access_token) {
-              const errCode = String(body.error || 'access_denied');
-              const errDesc = String(body.error_description || '');
-              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-              res.end(
-                JSON.stringify({
-                  ok: false,
-                  message: 'Vuelve a Luma para ver el detalle del aviso.',
-                })
-              );
-              fail(new Error(`${errCode}${errDesc ? `: ${errDesc}` : ''}`));
-              return;
-            }
-
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(
-              JSON.stringify({
-                ok: true,
-                message: 'Ya puedes cerrar esta pestaña y volver a la aplicación Luma.',
-              })
-            );
-            succeed({
-              accessToken: String(body.access_token),
-              expiresIn: Number(body.expires_in) || 3500,
-            });
-          } catch (err) {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, message: 'Respuesta inválida.' }));
-            fail(err);
-          }
-          return;
-        }
-
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      if (req.method !== 'GET' || (reqUrl.pathname !== '/' && reqUrl.pathname !== '/callback')) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
         res.end('Not found');
-      }, listenPorts);
-    };
+        return;
+      }
 
-    startServer()
-      .then(({ server, port }) => {
-        serverRef = server;
+      const reqState = reqUrl.searchParams.get('state') || '';
+      const reqErr = reqUrl.searchParams.get('error') || '';
+      const reqErrDesc = reqUrl.searchParams.get('error_description') || '';
+      const reqCode = reqUrl.searchParams.get('code') || '';
+
+      if (!reqState || reqState !== state) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
+        res.end(
+          renderOAuthCallbackPage({
+            title: 'Verificación de seguridad inválida',
+            message: 'El parámetro state no coincide. Cierra esta pestaña e inténtalo desde Luma.',
+            success: false,
+          })
+        );
+        fail(new Error('No se pudo validar el estado de seguridad de OAuth.'));
+        return;
+      }
+
+      if (reqErr === 'access_denied') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
+        res.end(
+          renderOAuthCallbackPage({
+            title: 'Inicio de sesión cancelado',
+            message: 'Cancelaste el acceso en Google. Ya puedes cerrar esta pestaña y volver a Luma.',
+            success: false,
+          })
+        );
+        fail(new Error('access_denied: Inicio de sesión cancelado en el navegador.'));
+        return;
+      }
+
+      if (reqErr || !reqCode) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
+        res.end(
+          renderOAuthCallbackPage({
+            title: 'No se completó el acceso',
+            message: 'Vuelve a Luma para ver el detalle e intentarlo de nuevo.',
+            success: false,
+          })
+        );
+        fail(new Error(`${reqErr || 'access_denied'}${reqErrDesc ? `: ${reqErrDesc}` : ''}`));
+        return;
+      }
+
+      try {
+        const addr = server.address();
+        const boundPort = typeof addr === 'object' && addr ? addr.port : 0;
+        const tokens = await exchangeGoogleAuthorizationCode({
+          code: reqCode,
+          clientId,
+          redirectUri: `http://127.0.0.1:${boundPort}`,
+          codeVerifier: pkce.verifier,
+        });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
+        res.end(
+          renderOAuthCallbackPage({
+            title: '¡Sesión iniciada en Luma!',
+            message: 'Ya puedes cerrar esta pestaña y volver a la aplicación.',
+            success: true,
+          })
+        );
+        succeed(tokens);
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
+        res.end(
+          renderOAuthCallbackPage({
+            title: 'No se pudo completar el acceso con Google',
+            message: 'Vuelve a Luma para ver el detalle e intentarlo de nuevo.',
+            success: false,
+          })
+        );
+        fail(err);
+      }
+    });
+
+    serverRef = server;
+
+    new Promise((resListen, rejListen) => {
+      server.once('error', rejListen);
+      server.listen(0, '127.0.0.1', () => {
+        server.removeListener('error', rejListen);
+        const addr = server.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        if (!port) {
+          rejListen(new Error('No se pudo asignar un puerto loopback en 127.0.0.1.'));
+          return;
+        }
+        resListen(port);
+      });
+    })
+      .then((port) => {
         timeoutId = setTimeout(() => {
-          fail(new Error('Tiempo de espera agotado al iniciar sesión con Google en el navegador.'));
+          fail(
+            new Error(
+              'login_timeout: Tiempo de espera agotado al iniciar sesión con Google en el navegador.'
+            )
+          );
         }, 3 * 60 * 1000);
 
-        const redirectUri = useDesktopPkce
-          ? `http://127.0.0.1:${port}`
-          : `http://localhost:${port}/oauth/callback`;
-
-        // Allow luma://auth deep-link completion with the exact active state as well
-        pendingProtocolAuth = {
-          state,
-          clientId,
-          clientSecret,
-          redirectUri,
-          codeVerifier: pkce.verifier,
-          succeed,
-          fail,
-        };
-
+        const redirectUri = `http://127.0.0.1:${port}`;
         const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
         authUrl.searchParams.set('client_id', clientId);
         authUrl.searchParams.set('redirect_uri', redirectUri);
+        authUrl.searchParams.set('response_type', 'code');
         authUrl.searchParams.set('scope', scope);
         authUrl.searchParams.set('state', state);
+        authUrl.searchParams.set('code_challenge', pkce.challenge);
+        authUrl.searchParams.set('code_challenge_method', 'S256');
+        authUrl.searchParams.set('access_type', 'offline');
         authUrl.searchParams.set('prompt', 'select_account consent');
         authUrl.searchParams.set('include_granted_scopes', 'true');
-
-        if (useDesktopPkce) {
-          authUrl.searchParams.set('response_type', 'code');
-          authUrl.searchParams.set('code_challenge', pkce.challenge);
-          authUrl.searchParams.set('code_challenge_method', 'S256');
-          authUrl.searchParams.set('access_type', 'offline');
-        } else {
-          authUrl.searchParams.set('response_type', 'token');
-        }
 
         return shell.openExternal(authUrl.toString());
       })
@@ -814,7 +834,7 @@ ipcMain.handle('luma:open-drive-picker', async (_event, payload) => {
       resolve(docs);
     };
 
-    listenLoopbackServer(async (req, res) => {
+    listenPickerLoopbackServer(async (req, res) => {
       const reqUrl = new URL(req.url || '/', 'http://localhost');
 
       if (req.method === 'GET' && reqUrl.pathname === '/picker') {

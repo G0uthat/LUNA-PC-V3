@@ -399,7 +399,7 @@ export function createNotebookFromTemplate(
 }
 
 export function createSeedWorkspace(): LumaWorkspaceState {
-  const now = Date.now();
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
 
   const docs: LumaDocument[] = [
     {
@@ -832,6 +832,7 @@ export function createSeedWorkspace(): LumaWorkspaceState {
   const nbCornell = createNotebookFromTemplate('cornell', 'Apuntes · Lectura Profunda', 'A4');
   nbCornell.id = 'nb_seed_cornell';
   nbCornell.pinned = true;
+  nbCornell.updatedAt = now;
 
   const nbMap = createNotebookFromTemplate('concept_map', 'Mapa Conceptual · Arquitectura', 'WIDE_16_9');
   nbMap.id = 'nb_seed_map';

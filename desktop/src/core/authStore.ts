@@ -29,6 +29,11 @@ interface PersistedOnboarding {
   skippedOffline: boolean;
 }
 
+interface RemovedDeviceRecord {
+  id: string;
+  removedAt: string;
+}
+
 interface PersistedProfileMeta {
   displayName?: string;
   hasCustomDisplayName?: boolean;
@@ -36,6 +41,7 @@ interface PersistedProfileMeta {
   customAvatarDataUrl?: string;
   avatarUpdatedAt?: string;
   devices?: DeviceRecord[];
+  removedDevices?: RemovedDeviceRecord[];
   lastKnownUser?: CloudUser | null;
 }
 
@@ -43,7 +49,7 @@ function detectPlatform(): DeviceRecord['platform'] {
   if (typeof navigator === 'undefined') return 'web';
   const ua = navigator.userAgent.toLowerCase();
   if (ua.includes('android')) return 'android';
-  if (ua.includes('iphone') || ua.includes('ipad')) return 'ios';
+  if (ua.includes('iphone') || ua.includes('ipad') || ua.includes('ipod')) return 'ios';
   if (ua.includes('win')) return 'windows';
   if (ua.includes('mac')) return 'macos';
   if (ua.includes('linux')) return 'linux';
@@ -51,17 +57,20 @@ function detectPlatform(): DeviceRecord['platform'] {
 }
 
 function defaultDeviceLabel(platform: DeviceRecord['platform']): string {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
   switch (platform) {
     case 'windows':
       return 'PC Windows';
     case 'macos':
       return 'Mac';
     case 'linux':
-      return 'Equipo Linux';
+      return 'PC Linux';
     case 'android':
-      return 'Teléfono Android';
+      return ua.includes('tablet') || (!ua.includes('mobile') && ua.includes('android'))
+        ? 'Tablet Android'
+        : 'Celular Android';
     case 'ios':
-      return 'iPhone / iPad';
+      return ua.includes('ipad') ? 'iPad' : 'iPhone';
     default:
       return 'Navegador Web';
   }
@@ -122,20 +131,80 @@ function writeProfileMeta(meta: PersistedProfileMeta): void {
   }
 }
 
+function normalizeDeviceRecord(d: DeviceRecord, currentDeviceId: string): DeviceRecord {
+  const iso = d.lastActiveAt || d.lastActive || new Date().toISOString();
+  return {
+    id: d.id,
+    name: d.name,
+    platform: d.platform,
+    appVersion: d.appVersion || LUMA_CORE_CONFIG.appVersion,
+    lastActiveAt: iso,
+    lastActive: iso,
+    isCurrent: d.id === currentDeviceId,
+  };
+}
+
 function createCurrentDeviceRecord(deviceId: string, existingName?: string): DeviceRecord {
   const platform = detectPlatform();
+  const nowIso = new Date().toISOString();
   return {
     id: deviceId,
     name: existingName?.trim() || defaultDeviceLabel(platform),
     platform,
     appVersion: LUMA_CORE_CONFIG.appVersion,
-    lastActiveAt: new Date().toISOString(),
+    lastActiveAt: nowIso,
+    lastActive: nowIso,
     isCurrent: true,
   };
 }
 
 function sanitizeDisplayName(input: string): string {
   return input.replace(/[<>]/g, '').trim().slice(0, 64);
+}
+
+function mergeDeviceLists(params: {
+  localDevices: DeviceRecord[];
+  remoteDevices: DeviceRecord[];
+  removedDevices: RemovedDeviceRecord[];
+  currentDeviceId: string;
+}): DeviceRecord[] {
+  const removedMap = new Map<string, number>();
+  for (const r of params.removedDevices) {
+    const ts = Date.parse(r.removedAt || '');
+    if (!Number.isNaN(ts)) {
+      const prev = removedMap.get(r.id) ?? 0;
+      if (ts > prev) removedMap.set(r.id, ts);
+    }
+  }
+
+  const deviceMap = new Map<string, DeviceRecord>();
+  for (const raw of [...params.remoteDevices, ...params.localDevices]) {
+    if (!raw || !raw.id) continue;
+    const dev = normalizeDeviceRecord(raw, params.currentDeviceId);
+    const activeTs = Date.parse(dev.lastActiveAt) || 0;
+    const removedTs = removedMap.get(dev.id) ?? 0;
+    // If device was explicitly removed after its last activity (and is not the current device), keep it removed
+    if (dev.id !== params.currentDeviceId && removedTs > activeTs) {
+      continue;
+    }
+    const prev = deviceMap.get(dev.id);
+    const prevTs = prev ? Date.parse(prev.lastActiveAt) || 0 : -1;
+    if (!prev || activeTs >= prevTs) {
+      deviceMap.set(dev.id, dev);
+    }
+  }
+
+  const current =
+    deviceMap.get(params.currentDeviceId) ?? createCurrentDeviceRecord(params.currentDeviceId);
+  const others = Array.from(deviceMap.values())
+    .filter((d) => d.id !== params.currentDeviceId)
+    .sort((a, b) => (Date.parse(b.lastActiveAt) || 0) - (Date.parse(a.lastActiveAt) || 0))
+    .slice(0, Math.max(0, LUMA_CORE_CONFIG.maxConnectedDevices - 1));
+
+  return [
+    { ...current, isCurrent: true },
+    ...others.map((d) => ({ ...d, isCurrent: false })),
+  ];
 }
 
 function buildInitialState(): AuthSessionState {
@@ -150,7 +219,7 @@ function buildInitialState(): AuthSessionState {
     currentDevice,
     ...existingDevices
       .filter((d) => d.id !== deviceId)
-      .map((d) => ({ ...d, isCurrent: false })),
+      .map((d) => normalizeDeviceRecord(d, deviceId)),
   ].slice(0, LUMA_CORE_CONFIG.maxConnectedDevices);
 
   return {
@@ -162,7 +231,7 @@ function buildInitialState(): AuthSessionState {
     currentDeviceId: deviceId,
     devices,
     entitlement: getEntitlementService().getCachedEntitlement(null),
-    profileUpdatedAt: meta.displayNameUpdatedAt ?? new Date().toISOString(),
+    profileUpdatedAt: meta.displayNameUpdatedAt ?? new Date(0).toISOString(),
   };
 }
 
@@ -176,6 +245,11 @@ function emit(next: AuthSessionState): void {
 
 export function getAuthSession(): AuthSessionState {
   return state;
+}
+
+export function getRemovedDevices(): RemovedDeviceRecord[] {
+  const meta = readProfileMeta();
+  return Array.isArray(meta.removedDevices) ? meta.removedDevices : [];
 }
 
 export function subscribeAuthSession(listener: (next: AuthSessionState) => void): () => void {
@@ -232,6 +306,9 @@ export function connectAccountSession(params: {
       : undefined;
   const resolvedAvatarUrl = customAvatar || params.avatarUrl;
   const nowIso = new Date().toISOString();
+  const initialNameTs = keepCustomName && meta.displayNameUpdatedAt
+    ? meta.displayNameUpdatedAt
+    : new Date(0).toISOString();
 
   const user: CloudUser = {
     id: `${params.provider}:${params.email.toLowerCase()}`,
@@ -241,7 +318,7 @@ export function connectAccountSession(params: {
     avatarUrl: resolvedAvatarUrl,
     googleAvatarUrl: params.avatarUrl,
     hasCustomAvatar: Boolean(customAvatar),
-    avatarUpdatedAt: meta.avatarUpdatedAt ?? nowIso,
+    avatarUpdatedAt: meta.avatarUpdatedAt ?? new Date(0).toISOString(),
     provider: params.provider,
   };
 
@@ -251,18 +328,31 @@ export function connectAccountSession(params: {
     currentDevice,
     ...state.devices
       .filter((d) => d.id !== state.currentDeviceId)
-      .map((d) => ({ ...d, isCurrent: false })),
+      .map((d) => normalizeDeviceRecord(d, state.currentDeviceId)),
   ].slice(0, LUMA_CORE_CONFIG.maxConnectedDevices);
+
+  // If this device was previously removed on another device, re-registering it now clears old tombstone
+  const remainingRemoved = (meta.removedDevices ?? []).filter(
+    (r) => r.id !== state.currentDeviceId
+  );
 
   writeOnboarding({ welcomeCompleted: true, skippedOffline: false });
   writeProfileMeta({
     displayName: resolvedDisplayName,
     hasCustomDisplayName: keepCustomName,
-    displayNameUpdatedAt: keepCustomName ? meta.displayNameUpdatedAt ?? nowIso : nowIso,
+    displayNameUpdatedAt: initialNameTs,
     customAvatarDataUrl: customAvatar,
-    avatarUpdatedAt: meta.avatarUpdatedAt ?? nowIso,
+    avatarUpdatedAt: meta.avatarUpdatedAt ?? new Date(0).toISOString(),
     devices: nextDevices,
+    removedDevices: remainingRemoved,
     lastKnownUser: user,
+  });
+
+  console.info('[Luma Auth] Dispositivo actual registrado:', {
+    id: currentDevice.id,
+    name: currentDevice.name,
+    platform: currentDevice.platform,
+    lastActiveAt: currentDevice.lastActiveAt,
   });
 
   const entitlement = getEntitlementService().getCachedEntitlement(user);
@@ -276,8 +366,37 @@ export function connectAccountSession(params: {
     user,
     devices: nextDevices,
     entitlement,
-    profileUpdatedAt: nowIso,
+    profileUpdatedAt: initialNameTs,
   });
+}
+
+/**
+ * Actualiza lastActive del dispositivo actual (al abrir la app, volver al foco o cada pocos minutos).
+ */
+export function touchCurrentDeviceActivity(): DeviceRecord {
+  const nowIso = new Date().toISOString();
+  const nextDevices = state.devices.map((d) =>
+    d.id === state.currentDeviceId
+      ? {
+          ...d,
+          appVersion: LUMA_CORE_CONFIG.appVersion,
+          lastActiveAt: nowIso,
+          lastActive: nowIso,
+          isCurrent: true,
+        }
+      : d
+  );
+  const hasCurrent = nextDevices.some((d) => d.id === state.currentDeviceId);
+  const resolvedDevices = hasCurrent
+    ? nextDevices
+    : [createCurrentDeviceRecord(state.currentDeviceId), ...nextDevices].slice(
+        0,
+        LUMA_CORE_CONFIG.maxConnectedDevices
+      );
+  const meta = readProfileMeta();
+  writeProfileMeta({ ...meta, devices: resolvedDevices });
+  emit({ ...state, devices: resolvedDevices });
+  return resolvedDevices.find((d) => d.id === state.currentDeviceId)!;
 }
 
 /**
@@ -360,31 +479,132 @@ export function resetAccountAvatarToGoogle(): void {
 export function renameConnectedDevice(deviceId: string, newName: string): void {
   const clean = sanitizeDisplayName(newName);
   if (!clean) return;
+  const nowIso = new Date().toISOString();
   const nextDevices = state.devices.map((d) =>
-    d.id === deviceId ? { ...d, name: clean, lastActiveAt: new Date().toISOString() } : d
+    d.id === deviceId ? { ...d, name: clean, lastActiveAt: nowIso, lastActive: nowIso } : d
   );
   const meta = readProfileMeta();
   writeProfileMeta({ ...meta, devices: nextDevices });
-  emit({ ...state, devices: nextDevices, profileUpdatedAt: new Date().toISOString() });
+  emit({ ...state, devices: nextDevices });
 }
 
 /** Elimina otro dispositivo de la lista de dispositivos conectados */
 export function removeConnectedDevice(deviceId: string): void {
   if (deviceId === state.currentDeviceId) return;
+  const nowIso = new Date().toISOString();
   const nextDevices = state.devices.filter((d) => d.id !== deviceId);
   const meta = readProfileMeta();
-  writeProfileMeta({ ...meta, devices: nextDevices });
-  emit({ ...state, devices: nextDevices, profileUpdatedAt: new Date().toISOString() });
+  const prevRemoved = Array.isArray(meta.removedDevices) ? meta.removedDevices : [];
+  const nextRemoved = [
+    ...prevRemoved.filter((r) => r.id !== deviceId),
+    { id: deviceId, removedAt: nowIso },
+  ].slice(-30);
+  writeProfileMeta({ ...meta, devices: nextDevices, removedDevices: nextRemoved });
+  emit({ ...state, devices: nextDevices });
 }
 
-/** Construye el archivo `luma-profile.json` listo para subir a `/Luma/` en Drive */
+/**
+ * Fusiona los datos de identidad y dispositivos recibidos desde `luma-profile.json` en Drive
+ * dentro del estado local SIN sobrescribir el dispositivo actual.
+ */
+export function applyRemoteProfileToAuth(remote: LumaProfileJson): {
+  mergedDevices: DeviceRecord[];
+  mergedRemovedDevices: RemovedDeviceRecord[];
+} {
+  const meta = readProfileMeta();
+  const localRemoved = Array.isArray(meta.removedDevices) ? meta.removedDevices : [];
+  const remoteRemoved = Array.isArray(remote.removedDevices) ? remote.removedDevices : [];
+
+  const removedMap = new Map<string, string>();
+  for (const r of [...remoteRemoved, ...localRemoved]) {
+    if (!r?.id || !r.removedAt) continue;
+    const prev = removedMap.get(r.id);
+    if (!prev || Date.parse(r.removedAt) > Date.parse(prev)) {
+      removedMap.set(r.id, r.removedAt);
+    }
+  }
+  // Never keep current device in removedDevices once it is actively syncing
+  removedMap.delete(state.currentDeviceId);
+
+  const mergedRemovedDevices: RemovedDeviceRecord[] = Array.from(removedMap.entries()).map(
+    ([id, removedAt]) => ({ id, removedAt })
+  );
+
+  const mergedDevices = mergeDeviceLists({
+    localDevices: state.devices,
+    remoteDevices: Array.isArray(remote.devices) ? remote.devices : [],
+    removedDevices: mergedRemovedDevices,
+    currentDeviceId: state.currentDeviceId,
+  });
+
+  const localNameTs = Date.parse(state.profileUpdatedAt || '0') || 0;
+  const remoteNameTs = Date.parse(remote.displayNameUpdatedAt || remote.updatedAt || '0') || 0;
+  const useRemoteName = Boolean(remote.displayName?.trim()) && remoteNameTs > localNameTs;
+  const nextDisplayName = useRemoteName
+    ? sanitizeDisplayName(remote.displayName)
+    : state.user?.displayName || state.user?.name || 'Usuario Luma';
+  const nextDisplayNameTs = useRemoteName
+    ? remote.displayNameUpdatedAt || remote.updatedAt
+    : state.profileUpdatedAt;
+
+  const localAvatarTs = Date.parse(meta.avatarUpdatedAt || '0') || 0;
+  const remoteAvatarTs = Date.parse(remote.avatarUpdatedAt || '0') || 0;
+  const useRemoteAvatar = remoteAvatarTs > localAvatarTs;
+  const nextCustomAvatar = useRemoteAvatar
+    ? remote.customAvatarDataUrl?.startsWith('data:image/')
+      ? remote.customAvatarDataUrl
+      : undefined
+    : meta.customAvatarDataUrl;
+  const nextAvatarTs = useRemoteAvatar ? remote.avatarUpdatedAt : meta.avatarUpdatedAt;
+
+  const nextUser: CloudUser | null = state.user
+    ? {
+        ...state.user,
+        displayName: nextDisplayName,
+        avatarUrl: nextCustomAvatar ?? state.user.googleAvatarUrl,
+        hasCustomAvatar: Boolean(nextCustomAvatar),
+        avatarUpdatedAt: nextAvatarTs ?? state.user.avatarUpdatedAt,
+      }
+    : null;
+
+  writeProfileMeta({
+    ...meta,
+    displayName: nextDisplayName,
+    hasCustomDisplayName: useRemoteName ? true : meta.hasCustomDisplayName,
+    displayNameUpdatedAt: nextDisplayNameTs,
+    customAvatarDataUrl: nextCustomAvatar,
+    avatarUpdatedAt: nextAvatarTs,
+    devices: mergedDevices,
+    removedDevices: mergedRemovedDevices,
+    lastKnownUser: nextUser ?? meta.lastKnownUser,
+  });
+
+  emit({
+    ...state,
+    user: nextUser,
+    devices: mergedDevices,
+    profileUpdatedAt: nextDisplayNameTs,
+  });
+
+  console.info('[Luma Auth] Dispositivos sincronizados con luma-profile.json:', {
+    total: mergedDevices.length,
+    devices: mergedDevices.map((d) => `${d.name} (${d.platform}${d.isCurrent ? ' · actual' : ''})`),
+  });
+
+  return { mergedDevices, mergedRemovedDevices };
+}
+
+/** Construye el archivo `luma-profile.json` base listo para combinar o subir a Drive */
 export function buildLumaProfileJson(rootFolder?: { id: string; name: string }): LumaProfileJson {
   const nowIso = new Date().toISOString();
+  const meta = readProfileMeta();
   return {
     schemaVersion: 1,
     updatedAt: nowIso,
     displayName: state.user?.displayName || state.user?.name || 'Usuario Luma',
     displayNameUpdatedAt: state.profileUpdatedAt || nowIso,
+    customAvatarDataUrl: meta.customAvatarDataUrl,
+    avatarUpdatedAt: meta.avatarUpdatedAt,
     provider: state.provider ?? 'google',
     activeRootFolderId: rootFolder?.id,
     activeRootFolderName: rootFolder?.name,
@@ -394,7 +614,9 @@ export function buildLumaProfileJson(rootFolder?: { id: string; name: string }):
       platform: d.platform,
       appVersion: d.appVersion,
       lastActiveAt: d.lastActiveAt,
+      lastActive: d.lastActiveAt,
     })),
+    removedDevices: getRemovedDevices(),
   };
 }
 
@@ -410,18 +632,17 @@ export function mergeLumaProfiles(
     Date.parse(remote.displayNameUpdatedAt || remote.updatedAt) >
     Date.parse(local.displayNameUpdatedAt || local.updatedAt);
 
-  const deviceMap = new Map<string, DeviceRecord>();
-  for (const d of [...remote.devices, ...local.devices]) {
-    const prev = deviceMap.get(d.id);
-    if (!prev || Date.parse(d.lastActiveAt) >= Date.parse(prev.lastActiveAt)) {
-      deviceMap.set(d.id, d);
-    }
-  }
-  const mergedDevices = Array.from(deviceMap.values())
-    .sort((a, b) => Date.parse(b.lastActiveAt) - Date.parse(a.lastActiveAt))
-    .slice(0, LUMA_CORE_CONFIG.maxConnectedDevices);
+  const removedDevices = [...(remote.removedDevices ?? []), ...(local.removedDevices ?? [])];
+  const mergedDevices = mergeDeviceLists({
+    localDevices: local.devices ?? [],
+    remoteDevices: remote.devices ?? [],
+    removedDevices,
+    currentDeviceId: state.currentDeviceId,
+  });
 
   return {
+    ...remote,
+    ...local,
     schemaVersion: 1,
     updatedAt: new Date().toISOString(),
     displayName: useRemoteName ? remote.displayName : local.displayName,
@@ -432,6 +653,7 @@ export function mergeLumaProfiles(
     activeRootFolderId: local.activeRootFolderId ?? remote.activeRootFolderId,
     activeRootFolderName: local.activeRootFolderName ?? remote.activeRootFolderName,
     devices: mergedDevices,
+    removedDevices,
     preferencesSnapshot:
       Date.parse(remote.preferencesSnapshot?.updatedAt || '0') >
       Date.parse(local.preferencesSnapshot?.updatedAt || '0')
@@ -458,6 +680,6 @@ export function resetCoreLocalMetadata(): void {
     user: null,
     devices: [freshDevice],
     entitlement: getEntitlementService().getCachedEntitlement(null),
-    profileUpdatedAt: new Date().toISOString(),
+    profileUpdatedAt: new Date(0).toISOString(),
   });
 }

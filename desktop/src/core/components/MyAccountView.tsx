@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   Camera,
   Check,
@@ -9,6 +10,7 @@ import {
   LogOut,
   Monitor,
   Pencil,
+  RefreshCw,
   RotateCcw,
   Smartphone,
   Sparkles,
@@ -17,11 +19,17 @@ import {
 import { AuthSessionState, DeviceRecord } from '../types';
 import { LUMA_CORE_CONFIG } from '../config';
 import { GoogleSignInAction } from './GoogleSignInAction';
+import { formatRelativeSyncTime } from './SyncStatusButton';
 import { isSafeAvatarSrc, resizeImageFileToDataUrl } from '../../utils/avatarCache';
 
 interface MyAccountViewProps {
   session: AuthSessionState;
   resolvedAvatarSrc?: string;
+  isSyncing?: boolean;
+  lastSyncedAt?: number | null;
+  syncError?: string | null;
+  tokenNeedsRenewal?: boolean;
+  onSyncNow?: () => Promise<void> | void;
   onSignInGoogle: () => Promise<void>;
   onSignOut: () => void;
   onWipeLocalAndDisconnect: () => Promise<void>;
@@ -51,6 +59,11 @@ function renderPlatformIcon(platform: DeviceRecord['platform']) {
 export const MyAccountView: React.FC<MyAccountViewProps> = ({
   session,
   resolvedAvatarSrc,
+  isSyncing = false,
+  lastSyncedAt = null,
+  syncError = null,
+  tokenNeedsRenewal = false,
+  onSyncNow,
   onSignInGoogle,
   onSignOut,
   onWipeLocalAndDisconnect,
@@ -275,6 +288,52 @@ export const MyAccountView: React.FC<MyAccountViewProps> = ({
 
           {avatarError && (
             <p className="text-[11px] text-red-600 dark:text-red-400">{avatarError}</p>
+          )}
+        </div>
+      </section>
+
+      {/* Estado de sincronización multi-dispositivo + botón Sincronizar ahora */}
+      <section className="p-3.5 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-bg)] flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="min-w-0 space-y-0.5">
+          {syncError ? (
+            <div className="font-semibold text-red-600 dark:text-red-400 flex items-center gap-1.5">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>Error al sincronizar</span>
+            </div>
+          ) : (
+            <div className="font-semibold text-[var(--luma-ink)]">
+              {isSyncing ? 'Sincronizando con Google Drive...' : formatRelativeSyncTime(lastSyncedAt)}
+            </div>
+          )}
+          <div className="text-[11px] text-[var(--luma-ink-muted)] truncate">
+            {syncError
+              ? syncError
+              : tokenNeedsRenewal
+                ? 'Toca «Sincronizar ahora» o vuelve a iniciar sesión si Google pide permiso.'
+                : 'Biblioteca, progreso, notas, cuadernos, favoritos, temas y dispositivos.'}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {tokenNeedsRenewal && (
+            <button
+              type="button"
+              onClick={() => void onSignInGoogle()}
+              className="h-8 px-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-semibold"
+            >
+              Renovar acceso
+            </button>
+          )}
+          {onSyncNow && (
+            <button
+              type="button"
+              disabled={isSyncing}
+              onClick={() => void onSyncNow()}
+              className="h-8 px-3 rounded-lg bg-[var(--luma-accent)] text-[var(--luma-on-accent)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-65"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{isSyncing ? 'Sincronizando...' : 'Sincronizar ahora'}</span>
+            </button>
           )}
         </div>
       </section>

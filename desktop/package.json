@@ -49,15 +49,11 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
-      "package.json"
-    ],
-    "protocols": [
-      {
-        "name": "Luma",
-        "schemes": [
-          "luma"
-        ]
-      }
+      "package.json",
+      "!.env",
+      "!.env.*",
+      "!**/*.env",
+      "!**/*.env.*"
     ],
     "win": {
       "target": [

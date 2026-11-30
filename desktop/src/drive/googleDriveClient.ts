@@ -40,7 +40,13 @@ export const UNAVAILABLE_LOGIN_MESSAGE =
 let inMemoryAccessToken: string | null = null;
 let inMemoryTokenExpiresAt = 0;
 let inMemoryUser: { email?: string; name?: string; picture?: string } = {};
+let sessionActive = false;
+let tokenNeedsRenewal = false;
 let refreshTimerId: number | null = null;
+let silentRefreshPromise: Promise<string | null> | null = null;
+let redirectHydrationError: string | null = null;
+
+const OAUTH_REDIRECT_STATE_KEY = 'luma_oauth_redirect_state_v1';
 
 type AuthListener = (state: DriveAuthState) => void;
 const authListeners = new Set<AuthListener>();
@@ -59,13 +65,17 @@ export function subscribeDriveAuth(listener: AuthListener): () => void {
 }
 
 export function getDriveAuthState(): DriveAuthState {
-  const valid = Boolean(inMemoryAccessToken && Date.now() < inMemoryTokenExpiresAt - 15_000);
+  const validToken = Boolean(
+    inMemoryAccessToken && Date.now() < inMemoryTokenExpiresAt - 15_000
+  );
+  const connected = sessionActive || validToken;
   return {
-    connected: valid,
-    email: valid ? inMemoryUser.email : undefined,
-    name: valid ? inMemoryUser.name : undefined,
-    picture: valid ? inMemoryUser.picture : undefined,
-    expiresAt: valid ? inMemoryTokenExpiresAt : undefined,
+    connected,
+    email: connected ? inMemoryUser.email : undefined,
+    name: connected ? inMemoryUser.name : undefined,
+    picture: connected ? inMemoryUser.picture : undefined,
+    expiresAt: validToken ? inMemoryTokenExpiresAt : undefined,
+    tokenNeedsRenewal: sessionActive && !validToken ? true : tokenNeedsRenewal,
     scopeMode: 'drive.file',
   };
 }
@@ -74,6 +84,12 @@ export function getInMemoryAccessToken(): string | null {
   if (!inMemoryAccessToken) return null;
   if (Date.now() >= inMemoryTokenExpiresAt - 10_000) return null;
   return inMemoryAccessToken;
+}
+
+export function getAndClearRedirectAuthError(): string | null {
+  const msg = redirectHydrationError;
+  redirectHydrationError = null;
+  return msg;
 }
 
 /* --------------------------------------------------------------------------
@@ -116,8 +132,18 @@ export function translateDriveError(err: unknown): string {
   ) {
     return 'El navegador bloqueó la ventana emergente de Google. Permite las ventanas emergentes para este sitio e inténtalo de nuevo.';
   }
-  if (lower.includes('popup_closed') || lower.includes('cerraste la ventana')) {
-    return 'Cerraste la ventana de Google antes de completar el inicio de sesión. Inténtalo de nuevo cuando quieras.';
+  if (
+    lower.includes('popup_closed') ||
+    lower.includes('cerraste la ventana') ||
+    lower.includes('cancel')
+  ) {
+    return 'Cancelaste el inicio de sesión con Google antes de completarlo. Inténtalo de nuevo cuando quieras.';
+  }
+  if (lower.includes('login_timeout') || lower.includes('tiempo de espera agotado')) {
+    return 'Tiempo de espera agotado al iniciar sesión con Google en el navegador.';
+  }
+  if (lower.includes('token_revoked') || lower.includes('invalid_grant')) {
+    return 'Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.';
   }
   if (
     lower.includes('org_internal') ||
@@ -145,22 +171,40 @@ export function translateDriveError(err: unknown): string {
   if (lower.includes('429') || lower.includes('rate limit')) {
     return 'Google Drive pidió esperar unos segundos por demasiadas solicitudes. Intenta de nuevo en un momento.';
   }
-  if (lower.includes('failed to fetch') || lower.includes('network')) {
+  if (
+    lower.includes('network_error') ||
+    lower.includes('offline') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('network')
+  ) {
     return 'Sin conexión a internet o no se pudo contactar con Google. Revisa tu red e inténtalo de nuevo.';
   }
   return msg || 'Ocurrió un error al comunicarse con Google Drive.';
 }
 
 /* --------------------------------------------------------------------------
- * Google Identity Services (OAuth 2.0 Token Client — Zero Backend)
+ * Google Identity Services (OAuth 2.0 Token Client & Desktop PKCE)
  * ------------------------------------------------------------------------*/
 function mapGisCallbackError(codeOrType: string, description?: string): Error {
   const code = (codeOrType || '').toLowerCase();
   const desc = (description || '').toLowerCase();
   const combined = `${code} ${desc}`;
 
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (
+    (typeof navigator !== 'undefined' && !navigator.onLine) ||
+    code === 'network_error' ||
+    code === 'offline' ||
+    combined.includes('sin conexión')
+  ) {
     return new Error('Sin conexión a internet. Revisa tu red e inténtalo de nuevo.');
+  }
+
+  if (code === 'login_timeout' || combined.includes('tiempo de espera agotado')) {
+    return new Error('Tiempo de espera agotado al iniciar sesión con Google en el navegador.');
+  }
+
+  if (code === 'token_revoked' || code === 'invalid_grant' || combined.includes('revocad')) {
+    return new Error('Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.');
   }
 
   if (
@@ -182,6 +226,12 @@ function mapGisCallbackError(codeOrType: string, description?: string): Error {
   ) {
     return new Error(
       'Cerraste la ventana de Google antes de completar el inicio de sesión. Inténtalo de nuevo cuando quieras.'
+    );
+  }
+
+  if (code === 'access_denied' && combined.includes('cancel')) {
+    return new Error(
+      'Cancelaste el inicio de sesión en el navegador. Inténtalo de nuevo cuando quieras.'
     );
   }
 
@@ -222,7 +272,7 @@ function mapGisCallbackError(codeOrType: string, description?: string): Error {
     return new Error(UNAVAILABLE_LOGIN_MESSAGE);
   }
 
-  console.error('[Luma Auth] Error inesperado de Google Identity Services:', {
+  console.error('[Luma Auth] Error inesperado de Google OAuth:', {
     code: codeOrType,
     description,
   });
@@ -238,13 +288,13 @@ function scheduleSilentRefresh(expiresInSec: number) {
   }
   const delayMs = Math.max(60_000, (expiresInSec - 240) * 1000);
   refreshTimerId = window.setTimeout(() => {
-    if (!inMemoryAccessToken || !navigator.onLine) return;
-    signInWithGoogleDrive({ silent: true }).catch(() => {
-      // If silent refresh fails, user will be prompted clearly on next Drive call
-      inMemoryAccessToken = null;
-      inMemoryTokenExpiresAt = 0;
+    if (!sessionActive) return;
+    if (!navigator.onLine) {
+      tokenNeedsRenewal = true;
       emitAuthState();
-    });
+      return;
+    }
+    void trySilentRefreshToken();
   }, delayMs);
 }
 
@@ -255,19 +305,241 @@ async function fetchGoogleUserInfo(token: string): Promise<void> {
     });
     if (!res.ok) return;
     const data = (await res.json()) as { email?: string; name?: string; picture?: string };
-    inMemoryUser = { email: data.email, name: data.name, picture: data.picture };
+    inMemoryUser = {
+      email: data.email || inMemoryUser.email,
+      name: data.name || inMemoryUser.name,
+      picture: data.picture || inMemoryUser.picture,
+    };
+    console.info('[Luma Auth] Perfil de Google verificado:', { email: inMemoryUser.email });
   } catch {
     // non-fatal
   }
 }
 
 async function resolveEffectiveGoogleClientId(): Promise<string> {
-  const buildId = LUMA_CORE_CONFIG.publicGoogleClientId.trim();
-  if (buildId) return buildId;
-  if (typeof window !== 'undefined' && window.lumaDesktop?.getOAuthClientId) {
-    return (await window.lumaDesktop.getOAuthClientId()).trim();
+  if (typeof window !== 'undefined' && window.lumaDesktop?.oauthGoogle) {
+    const desktopId = LUMA_CORE_CONFIG.publicGoogleDesktopClientId.trim();
+    if (desktopId) return desktopId;
+    if (window.lumaDesktop.getOAuthClientId) {
+      return (await window.lumaDesktop.getOAuthClientId()).trim();
+    }
+    return '';
   }
-  return '';
+  return LUMA_CORE_CONFIG.publicGoogleClientId.trim();
+}
+
+function isMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent);
+}
+
+function isStandalonePwa(): boolean {
+  if (typeof window === 'undefined') return false;
+  const nav = window.navigator as unknown as { standalone?: boolean };
+  return Boolean(
+    nav.standalone ||
+      window.matchMedia?.('(display-mode: standalone)')?.matches ||
+      window.matchMedia?.('(display-mode: fullscreen)')?.matches
+  );
+}
+
+function generateOAuthNonce(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '');
+  }
+  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function getWebRedirectUri(): string {
+  if (typeof window === 'undefined') return '';
+  return `${window.location.origin}${window.location.pathname}`;
+}
+
+function launchGoogleOAuthRedirect(clientId: string, loginHint?: string): void {
+  if (typeof window === 'undefined') return;
+  const nonce = generateOAuthNonce();
+  try {
+    sessionStorage.setItem(OAUTH_REDIRECT_STATE_KEY, nonce);
+  } catch {
+    // ignore restricted storage
+  }
+  const redirectUri = getWebRedirectUri();
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: 'token',
+    scope: GOOGLE_OAUTH_SCOPES,
+    include_granted_scopes: 'true',
+    state: nonce,
+    prompt: loginHint ? 'none' : 'select_account consent',
+  });
+  if (loginHint) {
+    params.set('login_hint', loginHint);
+  }
+  console.info('[Luma Auth] Iniciando flujo OAuth por redirect (móvil/PWA):', {
+    redirectUri,
+    scopes: GOOGLE_OAUTH_SCOPES,
+  });
+  window.location.assign(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
+}
+
+export function consumeGoogleOAuthRedirectCallback(): boolean {
+  if (typeof window === 'undefined') return false;
+  const hash = window.location.hash || '';
+  if (!hash || (!hash.includes('access_token=') && !hash.includes('error='))) {
+    return false;
+  }
+
+  const params = new URLSearchParams(hash.replace(/^#/, ''));
+  const accessToken = params.get('access_token');
+  const expiresIn = Number(params.get('expires_in') || 3500) || 3500;
+  const returnedState = params.get('state') || '';
+  const oauthError = params.get('error');
+  const oauthErrorDesc = params.get('error_description') || undefined;
+
+  // Strip sensitive fragment from browser URL immediately
+  try {
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+  } catch {
+    // ignore
+  }
+
+  let expectedState: string | null = null;
+  try {
+    expectedState = sessionStorage.getItem(OAUTH_REDIRECT_STATE_KEY);
+    sessionStorage.removeItem(OAUTH_REDIRECT_STATE_KEY);
+  } catch {
+    // ignore
+  }
+
+  if (expectedState && returnedState && expectedState !== returnedState) {
+    console.error('[Luma Auth] State inválido al regresar de Google OAuth redirect.');
+    redirectHydrationError = 'La verificación de seguridad de Google expiró. Intenta iniciar sesión de nuevo.';
+    return false;
+  }
+
+  if (oauthError || !accessToken) {
+    const mapped = mapGisCallbackError(oauthError || 'access_denied', oauthErrorDesc);
+    console.error('[Luma Auth] Error devuelto por Google OAuth redirect:', mapped.message);
+    redirectHydrationError = mapped.message;
+    return false;
+  }
+
+  inMemoryAccessToken = accessToken;
+  inMemoryTokenExpiresAt = Date.now() + expiresIn * 1000;
+  sessionActive = true;
+  tokenNeedsRenewal = false;
+  console.info('[Luma Auth] Token OAuth restaurado desde redirect móvil.', { expiresIn });
+  emitAuthState();
+
+  void fetchGoogleUserInfo(accessToken).then(() => {
+    scheduleSilentRefresh(expiresIn);
+    emitAuthState();
+  });
+
+  return true;
+}
+
+// Consume OAuth redirect hash immediately if returning from mobile Google sign-in
+if (typeof window !== 'undefined') {
+  consumeGoogleOAuthRedirectCallback();
+}
+
+export async function restoreElectronDriveSession(): Promise<{
+  restored: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}> {
+  if (typeof window === 'undefined' || !window.lumaDesktop?.silentRefreshGoogle) {
+    return { restored: false };
+  }
+  try {
+    const res = await window.lumaDesktop.silentRefreshGoogle();
+    if (res?.ok && res.accessToken) {
+      const expiresIn = res.expiresIn ?? 3500;
+      inMemoryAccessToken = res.accessToken;
+      inMemoryTokenExpiresAt = Date.now() + expiresIn * 1000;
+      sessionActive = true;
+      tokenNeedsRenewal = false;
+      await fetchGoogleUserInfo(res.accessToken);
+      scheduleSilentRefresh(expiresIn);
+      emitAuthState();
+      console.info('[Luma Auth] Sesión de escritorio restaurada desde safeStorage.');
+      return { restored: true };
+    }
+
+    if (res?.errorCode === 'token_revoked') {
+      console.warn('[Luma Auth] Refresh token revocado o expirado al restaurar sesión.');
+      signOutGoogleDrive();
+      return {
+        restored: false,
+        errorCode: 'token_revoked',
+        errorMessage:
+          res.message || 'Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.',
+      };
+    }
+
+    if (res?.errorCode === 'network_error') {
+      tokenNeedsRenewal = true;
+      emitAuthState();
+      return {
+        restored: false,
+        errorCode: 'network_error',
+        errorMessage:
+          res.message || 'Sin conexión a internet. Revisa tu red para renovar la sesión.',
+      };
+    }
+
+    return { restored: false, errorCode: res?.errorCode };
+  } catch (err) {
+    return {
+      restored: false,
+      errorMessage: err instanceof Error ? err.message : undefined,
+    };
+  }
+}
+
+export async function trySilentRefreshToken(): Promise<string | null> {
+  if (!sessionActive) return null;
+  const current = getInMemoryAccessToken();
+  if (current) return current;
+
+  if (silentRefreshPromise) {
+    return silentRefreshPromise;
+  }
+
+  silentRefreshPromise = (async () => {
+    try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        tokenNeedsRenewal = true;
+        emitAuthState();
+        return null;
+      }
+      console.info('[Luma Auth] Intentando renovar token silenciosamente sin cerrar sesión...');
+      const next = await signInWithGoogleDrive({ silent: true });
+      if (next.connected && getInMemoryAccessToken()) {
+        tokenNeedsRenewal = false;
+        console.info('[Luma Auth] Token renovado silenciosamente con éxito.');
+        return getInMemoryAccessToken();
+      }
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('token_revoked') || msg.includes('revocad') || msg.includes('invalid_grant')) {
+        console.warn('[Luma Auth] Refresh token revocado durante renovación automática.');
+        signOutGoogleDrive();
+        return null;
+      }
+      console.warn('[Luma Auth] Renovación silenciosa pendiente (sesión conservada):', err);
+      tokenNeedsRenewal = true;
+      emitAuthState();
+      return null;
+    } finally {
+      silentRefreshPromise = null;
+    }
+  })();
+
+  return silentRefreshPromise;
 }
 
 export async function signInWithGoogleDrive(
@@ -277,19 +549,64 @@ export async function signInWithGoogleDrive(
     throw new Error('Sin conexión a internet. Revisa tu red e inténtalo de nuevo.');
   }
 
+  const isElectron = typeof window !== 'undefined' && Boolean(window.lumaDesktop?.oauthGoogle);
   const clientId = await resolveEffectiveGoogleClientId();
-  if (!clientId) {
+  if (!clientId && !(options?.silent && isElectron)) {
     console.error(
-      '[Luma Auth] Falta la variable de entorno import.meta.env.VITE_GOOGLE_CLIENT_ID. Configúrala para habilitar el inicio de sesión con Google.'
+      isElectron
+        ? '[Luma Auth] Falta configurar el Client ID público de Google (tipo Aplicación de escritorio).'
+        : '[Luma Auth] Falta configurar VITE_GOOGLE_CLIENT_ID para habilitar el inicio de sesión con Google.'
     );
     throw new Error(UNAVAILABLE_LOGIN_MESSAGE);
   }
 
-  // En la app de escritorio (.exe), el origen interno es file://; usamos el navegador del sistema + loopback localhost.
-  if (typeof window !== 'undefined' && window.lumaDesktop?.oauthGoogle) {
+  if (!options?.silent) {
+    console.info('[Luma Auth] Iniciando sesión con Google...', {
+      electron: isElectron,
+      mobile: isMobileBrowser(),
+      standalonePwa: isStandalonePwa(),
+      scopes: GOOGLE_OAUTH_SCOPES,
+    });
+  }
+
+  // 1. Electron desktop (.exe): system browser + PKCE S256 + 127.0.0.1 random port + safeStorage refresh_token
+  if (isElectron && window.lumaDesktop?.oauthGoogle) {
     if (options?.silent) {
+      if (window.lumaDesktop.silentRefreshGoogle) {
+        const refreshed = await window.lumaDesktop.silentRefreshGoogle();
+        if (refreshed?.ok && refreshed.accessToken) {
+          const expiresIn = refreshed.expiresIn ?? 3500;
+          inMemoryAccessToken = refreshed.accessToken;
+          inMemoryTokenExpiresAt = Date.now() + expiresIn * 1000;
+          sessionActive = true;
+          tokenNeedsRenewal = false;
+          await fetchGoogleUserInfo(refreshed.accessToken);
+          scheduleSilentRefresh(expiresIn);
+          emitAuthState();
+          return getDriveAuthState();
+        }
+        if (refreshed?.errorCode === 'token_revoked') {
+          signOutGoogleDrive();
+          throw new Error(
+            `token_revoked: ${
+              refreshed.message ||
+              'Tu autorización de Google fue revocada o expiró. Inicia sesión de nuevo.'
+            }`
+          );
+        }
+        if (refreshed?.errorCode === 'network_error') {
+          tokenNeedsRenewal = true;
+          emitAuthState();
+          throw new Error(
+            refreshed.message || 'Sin conexión a internet. Revisa tu red para renovar la sesión.'
+          );
+        }
+      }
+      tokenNeedsRenewal = true;
+      emitAuthState();
       throw new Error('401 unauthenticated');
     }
+
     try {
       const result = await window.lumaDesktop.oauthGoogle({
         clientId,
@@ -298,12 +615,15 @@ export async function signInWithGoogleDrive(
       const expiresIn = result.expiresIn ?? 3500;
       inMemoryAccessToken = result.accessToken;
       inMemoryTokenExpiresAt = Date.now() + expiresIn * 1000;
+      sessionActive = true;
+      tokenNeedsRenewal = false;
       await fetchGoogleUserInfo(result.accessToken);
       scheduleSilentRefresh(expiresIn);
       emitAuthState();
       return getDriveAuthState();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? '');
+      console.error('[Luma Auth] Error en OAuth escritorio:', msg);
       const colonIdx = msg.indexOf(':');
       if (colonIdx > 0 && /^[a-z_]+$/i.test(msg.slice(0, colonIdx).trim())) {
         throw mapGisCallbackError(msg.slice(0, colonIdx).trim(), msg.slice(colonIdx + 1).trim());
@@ -315,10 +635,29 @@ export async function signInWithGoogleDrive(
     }
   }
 
-  await loadGoogleGsiScript();
+  // 2. Installed mobile PWA: standalone windows block popups reliably -> go straight to OAuth redirect
+  if (!options?.silent && isStandalonePwa()) {
+    launchGoogleOAuthRedirect(clientId, inMemoryUser.email);
+    return new Promise<DriveAuthState>(() => undefined);
+  }
+
+  try {
+    await loadGoogleGsiScript();
+  } catch (scriptErr) {
+    if (!options?.silent && isMobileBrowser()) {
+      console.warn('[Luma Auth] gsi/client bloqueado en móvil; usando fallback OAuth redirect.');
+      launchGoogleOAuthRedirect(clientId, inMemoryUser.email);
+      return new Promise<DriveAuthState>(() => undefined);
+    }
+    throw scriptErr;
+  }
 
   const oauth2 = window.google?.accounts?.oauth2;
   if (!oauth2) {
+    if (!options?.silent && isMobileBrowser()) {
+      launchGoogleOAuthRedirect(clientId, inMemoryUser.email);
+      return new Promise<DriveAuthState>(() => undefined);
+    }
     console.error('[Luma Auth] window.google.accounts.oauth2 no está disponible después de cargar gsi/client.');
     throw new Error(
       'No se pudo inicializar el servicio de Google. Verifica tu conexión o bloqueadores de scripts.'
@@ -332,18 +671,42 @@ export async function signInWithGoogleDrive(
         scope: GOOGLE_OAUTH_SCOPES,
         callback: async (resp) => {
           if (resp.error || !resp.access_token) {
+            const code = (resp.error || '').toLowerCase();
+            if (
+              !options?.silent &&
+              (code === 'popup_failed_to_open' || (isMobileBrowser() && code.includes('popup')))
+            ) {
+              launchGoogleOAuthRedirect(clientId, inMemoryUser.email);
+              return;
+            }
             reject(mapGisCallbackError(resp.error || 'access_denied', resp.error_description));
             return;
           }
           const expiresIn = resp.expires_in ?? 3500;
           inMemoryAccessToken = resp.access_token;
           inMemoryTokenExpiresAt = Date.now() + expiresIn * 1000;
+          sessionActive = true;
+          tokenNeedsRenewal = false;
           await fetchGoogleUserInfo(resp.access_token);
           scheduleSilentRefresh(expiresIn);
           emitAuthState();
           resolve(getDriveAuthState());
         },
         error_callback: (err) => {
+          const type = (err.type || '').toLowerCase();
+          const msg = (err.message || '').toLowerCase();
+          if (
+            !options?.silent &&
+            (type === 'popup_failed_to_open' ||
+              msg.includes('popup_failed_to_open') ||
+              msg.includes('popup blocked') ||
+              msg.includes('failed to open') ||
+              (isMobileBrowser() && type !== 'popup_closed' && type !== 'popup_closed_by_user'))
+          ) {
+            console.warn('[Luma Auth] Popup falló en navegador/móvil; cambiando automáticamente a OAuth redirect.');
+            launchGoogleOAuthRedirect(clientId, inMemoryUser.email);
+            return;
+          }
           reject(mapGisCallbackError(err.type || 'popup_closed', err.message));
         },
       });
@@ -354,6 +717,10 @@ export async function signInWithGoogleDrive(
       });
     } catch (err) {
       console.error('[Luma Auth] Excepción al iniciar TokenClient:', err);
+      if (!options?.silent && isMobileBrowser()) {
+        launchGoogleOAuthRedirect(clientId, inMemoryUser.email);
+        return;
+      }
       reject(
         err instanceof Error
           ? err
@@ -372,6 +739,11 @@ export function signOutGoogleDrive(): void {
   inMemoryAccessToken = null;
   inMemoryTokenExpiresAt = 0;
   inMemoryUser = {};
+  sessionActive = false;
+  tokenNeedsRenewal = false;
+  if (typeof window !== 'undefined' && window.lumaDesktop?.signOutGoogle) {
+    void window.lumaDesktop.signOutGoogle();
+  }
   if (token && window.google?.accounts?.oauth2?.revoke) {
     try {
       window.google.accounts.oauth2.revoke(token);
@@ -379,6 +751,7 @@ export function signOutGoogleDrive(): void {
       // ignore
     }
   }
+  console.info('[Luma Auth] Sesión de Google cerrada explícitamente.');
   emitAuthState();
 }
 
@@ -501,7 +874,6 @@ export async function pickDriveBookFilesWithGooglePicker(
       builder.enableFeature(pickerNs.Feature.MULTISELECT_ENABLED);
     }
     builder.setOAuthToken(token);
-    const appId = extractGoogleAppIdFromClientId(LUMA_CORE_CONFIG.publicGoogleClientId);
     if (appId) builder.setAppId(appId);
     if (apiKey?.trim()) {
       builder.setDeveloperKey(apiKey.trim());
@@ -527,17 +899,33 @@ export async function pickDriveBookFilesWithGooglePicker(
 /* --------------------------------------------------------------------------
  * Authenticated Fetch Helper
  * ------------------------------------------------------------------------*/
-async function driveFetch(url: string, init?: RequestInit): Promise<Response> {
-  if (!navigator.onLine) {
-    throw new Error('offline');
+async function getValidAccessTokenOrRefresh(): Promise<string> {
+  let token = getInMemoryAccessToken();
+  if (!token && sessionActive) {
+    token = await trySilentRefreshToken();
   }
-  const token = getInMemoryAccessToken();
   if (!token) {
     throw new Error('401 unauthenticated');
   }
+  return token;
+}
+
+async function driveFetch(url: string, init?: RequestInit, allowRetry = true): Promise<Response> {
+  if (!navigator.onLine) {
+    throw new Error('offline');
+  }
+  const token = await getValidAccessTokenOrRefresh();
   const headers = new Headers(init?.headers ?? {});
   headers.set('Authorization', `Bearer ${token}`);
   const res = await fetch(url, { ...init, headers });
+  if (res.status === 401 && allowRetry && sessionActive) {
+    inMemoryAccessToken = null;
+    inMemoryTokenExpiresAt = 0;
+    const renewed = await trySilentRefreshToken();
+    if (renewed) {
+      return driveFetch(url, init, false);
+    }
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     throw new Error(`${res.status} ${text || res.statusText}`);
@@ -717,8 +1105,7 @@ export async function downloadDriveFileResumable(
     onControllerReady?: (ctrl: ResumableDownloadController) => void;
   }
 ): Promise<{ blob: Blob; status: 'completed' | 'paused' | 'cancelled' }> {
-  const token = getInMemoryAccessToken();
-  if (!token) throw new Error('401 unauthenticated');
+  const token = await getValidAccessTokenOrRefresh();
 
   const existing = await getCachedDriveFile(file.id);
   if (existing?.completed && existing.blob) {
@@ -919,8 +1306,7 @@ export async function uploadFileResumable(params: {
   appProperties?: Record<string, string>;
   onProgress?: (percent: number) => void;
 }): Promise<{ id: string; modifiedTime: string; size: number; webViewLink?: string }> {
-  const token = getInMemoryAccessToken();
-  if (!token) throw new Error('401 unauthenticated');
+  const token = await getValidAccessTokenOrRefresh();
 
   const blob =
     typeof params.content === 'string'
@@ -1025,11 +1411,18 @@ export async function findDriveItem(params: {
   alternateNames?: string[];
   mimeType?: string;
   appPropertyRole?: string;
+  space?: 'drive' | 'appDataFolder';
 }): Promise<{ id: string; name: string; webViewLink?: string; modifiedTime?: string } | null> {
   const fields = encodeURIComponent('files(id,name,mimeType,webViewLink,modifiedTime)');
-  const parentClause = params.parentId
-    ? `'${escapeDriveQueryValue(params.parentId)}' in parents and `
-    : '';
+  const space = params.space ?? 'drive';
+  const spacesParam =
+    space === 'appDataFolder'
+      ? '&spaces=appDataFolder'
+      : '&supportsAllDrives=true&includeItemsFromAllDrives=true';
+  const parentClause =
+    params.parentId && space !== 'appDataFolder'
+      ? `'${escapeDriveQueryValue(params.parentId)}' in parents and `
+      : '';
   const mimeClause = params.mimeType
     ? ` and mimeType = '${escapeDriveQueryValue(params.mimeType)}'`
     : '';
@@ -1040,7 +1433,7 @@ export async function findDriveItem(params: {
       `${parentClause}trashed = false${mimeClause} and appProperties has { key='lumaApp' and value='1' } and appProperties has { key='lumaRole' and value='${escapeDriveQueryValue(params.appPropertyRole)}' }`
     );
     const resProp = await driveFetch(
-      `${DRIVE_API}/files?q=${qProp}&fields=${fields}&pageSize=5&orderBy=modifiedTime desc&supportsAllDrives=true&includeItemsFromAllDrives=true`
+      `${DRIVE_API}/files?q=${qProp}&fields=${fields}&pageSize=5&orderBy=modifiedTime desc${spacesParam}`
     );
     const dataProp = (await resProp.json()) as {
       files?: Array<{ id: string; name: string; webViewLink?: string; modifiedTime?: string }>;
@@ -1057,7 +1450,7 @@ export async function findDriveItem(params: {
       `${parentClause}trashed = false${mimeClause} and name = '${escapeDriveQueryValue(candidateName)}'`
     );
     const resName = await driveFetch(
-      `${DRIVE_API}/files?q=${qName}&fields=${fields}&pageSize=5&orderBy=modifiedTime desc&supportsAllDrives=true&includeItemsFromAllDrives=true`
+      `${DRIVE_API}/files?q=${qName}&fields=${fields}&pageSize=5&orderBy=modifiedTime desc${spacesParam}`
     );
     const dataName = (await resName.json()) as {
       files?: Array<{ id: string; name: string; webViewLink?: string; modifiedTime?: string }>;

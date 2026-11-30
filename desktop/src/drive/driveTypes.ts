@@ -15,10 +15,11 @@ export interface DriveAuthState {
   name?: string;
   picture?: string;
   expiresAt?: number;
+  tokenNeedsRenewal?: boolean;
   scopeMode: DriveScopeMode;
 }
 
-export type LumaDriveRole = 'root' | 'books' | 'notebooks' | 'series' | 'config';
+export type LumaDriveRole = 'root' | 'books' | 'notebooks' | 'series' | 'config' | 'profile';
 
 export interface LumaDriveWorkspaceIds {
   accountEmail: string;
@@ -32,6 +33,8 @@ export interface LumaDriveWorkspaceIds {
   seriesWebViewLink?: string;
   configFileId: string;
   configWebViewLink?: string;
+  profileFileId?: string;
+  profileWebViewLink?: string;
   lastSyncedAt?: number;
 }
 

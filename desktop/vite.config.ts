@@ -1,26 +1,10 @@
-import { defineConfig, loadEnv } from 'vite';
+import { defineConfig } from 'vite';
 import { fileURLToPath } from 'node:url';
-import path from 'node:path';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(({ mode }) => {
-  const desktopDir = path.dirname(fileURLToPath(import.meta.url));
-  const rootDir = path.resolve(desktopDir, '..');
-  const desktopEnv = loadEnv(mode, desktopDir, 'VITE_');
-  const rootEnv = loadEnv(mode, rootDir, 'VITE_');
-  if (!process.env.VITE_GOOGLE_CLIENT_ID) {
-    const fallbackClientId = (
-      desktopEnv.VITE_GOOGLE_CLIENT_ID ||
-      rootEnv.VITE_GOOGLE_CLIENT_ID ||
-      ''
-    ).trim();
-    if (fallbackClientId) {
-      process.env.VITE_GOOGLE_CLIENT_ID = fallbackClientId;
-    }
-  }
-
   // `vite build --mode electron` => build para el .exe (rutas relativas, sin PWA)
   const isElectron = mode === 'electron' || process.env.ELECTRON_BUILD === 'true';
   // Ruta base web. En GitHub Pages el workflow define VITE_BASE_PATH=/NOMBRE-DEL-REPO/
@@ -28,8 +12,18 @@ export default defineConfig(({ mode }) => {
   const rawBase = process.env.VITE_BASE_PATH?.trim() || '/';
   const withLead = rawBase.startsWith('/') ? rawBase : `/${rawBase}`;
   const webBase = withLead.endsWith('/') ? withLead : `${withLead}/`;
+  const webClientId = (process.env.VITE_GOOGLE_CLIENT_ID || '').trim();
+  const desktopClientId = (
+    process.env.VITE_GOOGLE_DESKTOP_CLIENT_ID ||
+    process.env.GOOGLE_DESKTOP_CLIENT_ID ||
+    webClientId
+  ).trim();
   return {
   base: isElectron ? './' : webBase,
+  define: {
+    'import.meta.env.VITE_GOOGLE_CLIENT_ID': JSON.stringify(webClientId),
+    'import.meta.env.VITE_GOOGLE_DESKTOP_CLIENT_ID': JSON.stringify(desktopClientId),
+  },
   resolve: isElectron
     ? {
         alias: {

@@ -50,7 +50,7 @@ import {
   StorageQuotaInfo,
 } from '../drive/driveTypes';
 import { formatBytes } from '../drive/driveCache';
-import { GoogleSignInAction } from '../core';
+import { GoogleSignInAction, formatRelativeSyncTime } from '../core';
 
 export type SettingsTabId =
   | 'appearance'
@@ -70,6 +70,8 @@ interface SettingsModalProps {
   driveSources: DriveSource[];
   lumaWorkspaceIds: LumaDriveWorkspaceIds | null;
   isSyncingDrive: boolean;
+  lastSyncedAt?: number | null;
+  syncError?: string | null;
   storageQuota: StorageQuotaInfo | null;
   pendingSyncCount: number;
   onClose: () => void;
@@ -127,6 +129,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   driveSources,
   lumaWorkspaceIds,
   isSyncingDrive,
+  lastSyncedAt = null,
+  syncError = null,
   storageQuota,
   pendingSyncCount,
   onClose,
@@ -612,7 +616,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="h-9 px-3.5 rounded-xl bg-[var(--luma-accent)] text-[var(--luma-on-accent)] text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-95 disabled:opacity-60"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDrive ? 'animate-spin' : ''}`} />
-                        <span>{isSyncingDrive ? 'Sincronizando...' : 'Sincronizar'}</span>
+                        <span>{isSyncingDrive ? 'Sincronizando...' : 'Sincronizar ahora'}</span>
                       </button>
 
                       <button
@@ -667,19 +671,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] divide-y divide-[var(--luma-border)]">
                     <div className="px-3.5 py-2 flex items-center justify-between text-[11px] font-semibold text-[var(--luma-ink-muted)]">
                       <span>Estructura en Google Drive (/LUMA)</span>
-                      <span>
-                        {lumaWorkspaceIds?.lastSyncedAt
-                          ? `Última sync: ${new Date(lumaWorkspaceIds.lastSyncedAt).toLocaleTimeString('es-ES', {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}`
-                          : driveAuth.connected
-                            ? 'Preparando...'
-                            : 'Se crea al iniciar sesión'}
+                      <span className={syncError ? 'text-red-500' : undefined}>
+                        {syncError
+                          ? 'Error al sincronizar'
+                          : isSyncingDrive
+                            ? 'Sincronizando...'
+                            : (lastSyncedAt ?? lumaWorkspaceIds?.lastSyncedAt)
+                              ? formatRelativeSyncTime(lastSyncedAt ?? lumaWorkspaceIds?.lastSyncedAt)
+                              : driveAuth.connected
+                                ? 'Preparando...'
+                                : 'Se crea al iniciar sesión'}
                       </span>
                     </div>
 
                     {[
+                      {
+                        key: 'profile',
+                        name: 'luma-profile.json',
+                        desc: 'Dispositivos (hasta 5), biblioteca, progreso, notas y temas',
+                        ready: Boolean(lumaWorkspaceIds?.profileFileId),
+                        icon: <FileJson className="w-4 h-4 text-[var(--luma-accent)] shrink-0" />,
+                      },
                       {
                         key: 'libros',
                         name: 'Libros/',
@@ -763,9 +775,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {driveStatusMsg}
                     </div>
                   )}
-                  {driveErrorMsg && (
+                  {(driveErrorMsg || syncError) && (
                     <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-400">
-                      {driveErrorMsg}
+                      Error al sincronizar: {driveErrorMsg || syncError}
                     </div>
                   )}
                 </section>

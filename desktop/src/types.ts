@@ -114,6 +114,7 @@ export interface HighlightNote {
   noteText: string;
   color: 'amber' | 'cobalt' | 'mint' | 'coral';
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface BookmarkItem {
@@ -122,6 +123,7 @@ export interface BookmarkItem {
   unitIndex: number;
   label: string;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface InkPoint {
@@ -173,8 +175,10 @@ export interface LumaDocument {
   currentUnit: number;
   progressPercent: number;
   pinned?: boolean;
+  pinnedUpdatedAt?: number;
   lastOpenedAt: number;
   addedAt: number;
+  updatedAt?: number;
   chapters: ParsedChapter[];
   slides?: SlidePage[];
   manhwaPanels?: ManhwaPanel[];
@@ -182,6 +186,8 @@ export interface LumaDocument {
   pdfPageCount?: number;
   annotationsByUnit?: Record<number, InkStroke[]>;
   stickyNotesByUnit?: Record<number, ReaderStickyNote[]>;
+  /** True when synced via luma-profile.json reference and binary/content is downloaded on demand */
+  needsRemoteDownload?: boolean;
   /** Optional Google Drive linkage */
   driveFileId?: string;
   driveSourceId?: string;
@@ -198,6 +204,7 @@ export interface SagaPlaylist {
   accentColor: string;
   documentIds: string[];
   createdAt: number;
+  updatedAt?: number;
 }
 
 export type NotebookPaperPattern = 'blank' | 'ruled' | 'grid' | 'dotted' | 'cornell';
@@ -459,10 +466,13 @@ export interface LumaNotebook {
   pageSize: NotebookPageSize;
   pageSetup?: NotebookPageSetup;
   pinned?: boolean;
+  pinnedUpdatedAt?: number;
   updatedAt: number;
   layers: NotebookLayer[];
   pages: NotebookPage[];
   activePageIndex: number;
+  /** True when only notebook metadata has been synced and full .luma.json will be downloaded on open/sync */
+  needsRemoteDownload?: boolean;
   /** Optional Google Drive linkage */
   driveFileId?: string;
   driveSourceId?: string;
@@ -608,6 +618,19 @@ export interface LumaDesktopBridge {
     clientId: string;
     scope: string;
   }) => Promise<{ accessToken: string; expiresIn: number }>;
+  silentRefreshGoogle?: () => Promise<{
+    ok: boolean;
+    accessToken?: string;
+    expiresIn?: number;
+    errorCode?:
+      | 'no_session'
+      | 'missing_client_id'
+      | 'network_error'
+      | 'token_revoked'
+      | 'refresh_failed';
+    message?: string;
+  }>;
+  signOutGoogle?: () => Promise<void>;
   openDrivePicker?: (payload: {
     accessToken: string;
     mode: 'books' | 'folder';
