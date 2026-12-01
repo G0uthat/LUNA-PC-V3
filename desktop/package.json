@@ -15,7 +15,8 @@
     "build": "npm run typecheck && npm run build:web",
     "build:electron": "vite build --mode electron",
     "dist:win": "vite build --mode electron && electron-builder --win --x64 --publish never",
-    "dev:electron": "electron ."
+    "dev:electron": "electron .",
+    "test": "node --experimental-strip-types tests/runTests.ts"
   },
   "dependencies": {
     "jszip": "^3.10.1",
@@ -71,7 +72,6 @@
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
-      "include": "build/installer.nsh",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Luma",

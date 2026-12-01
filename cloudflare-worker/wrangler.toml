@@ -1,0 +1,13 @@
+name = "luma-oauth-worker"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# IMPORTANTE:
+# Nunca escribas GOOGLE_CLIENT_ID ni GOOGLE_CLIENT_SECRET aquí.
+# Guárdalos de forma cifrada en Cloudflare con:
+#   npx wrangler secret put GOOGLE_CLIENT_ID
+#   npx wrangler secret put GOOGLE_CLIENT_SECRET
+
+[vars]
+# Opcional: agrega orígenes web adicionales separados por coma si usas CORS desde navegador.
+ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"

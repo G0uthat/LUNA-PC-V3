@@ -14,7 +14,34 @@ import {
   PageGeometry,
 } from './pageGeometry';
 
-function triggerDownload(blob: Blob, filename: string): void {
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Error leyendo archivo'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function triggerDownload(blob: Blob, filename: string): Promise<void> {
+  const bridge = typeof window !== 'undefined' ? window.lumaDesktop : undefined;
+  if (bridge?.isElectron && bridge.saveExport) {
+    try {
+      const base64 = await blobToBase64(blob);
+      await bridge.saveExport({
+        defaultName: filename,
+        data: base64,
+        encoding: 'base64',
+      });
+      return;
+    } catch {
+      // fallback to browser anchor download below
+    }
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -22,7 +49,7 @@ function triggerDownload(blob: Blob, filename: string): void {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 function loadImage(src: string): Promise<HTMLImageElement | null> {
@@ -260,23 +287,35 @@ export async function renderPageToOffscreenCanvas(
   }
   ctx.restore();
 
-  // 4. Optional Word-style flowing body text inside margins
-  if (page.bodyText && page.bodyText.trim()) {
-    ctx.save();
-    ctx.font = '15px "Literata", Georgia, serif';
-    ctx.fillStyle = '#1E293B';
-    const bodyWidth = Math.max(180, geom.w - margins.left - margins.right);
-    const indentPx = Math.round(setup.indentMm * geom.pxPerMm);
-    drawWrappedText(
-      ctx,
-      page.bodyText,
-      margins.left + indentPx,
-      margins.top + 20,
-      bodyWidth - indentPx,
-      25,
-      'left'
-    );
-    ctx.restore();
+  const drawSheetBodyText = () => {
+    if (page.bodyVisible !== false && page.bodyText && page.bodyText.trim()) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, page.bodyOpacity ?? 1));
+      const weight = page.bodyStyle?.bold ? '700' : '400';
+      const style = page.bodyStyle?.italic ? 'italic' : 'normal';
+      const fontSize = page.bodyStyle?.fontSize ?? 15;
+      const fontCss = resolveFontFamilyCss(page.bodyStyle?.fontFamily ?? 'Literata');
+      ctx.font = `${style} ${weight} ${fontSize}px ${fontCss}`;
+      ctx.fillStyle = page.bodyStyle?.color || '#1E293B';
+      const bodyWidth = Math.max(180, geom.w - margins.left - margins.right);
+      const indentPx = Math.round(setup.indentMm * geom.pxPerMm);
+      const lh = Math.round(fontSize * (page.bodyStyle?.lineHeight ?? 1.6));
+      drawWrappedText(
+        ctx,
+        page.bodyText,
+        margins.left + indentPx,
+        margins.top + fontSize + 4,
+        bodyWidth - indentPx,
+        lh,
+        page.bodyStyle?.align === 'justify' ? 'left' : page.bodyStyle?.align ?? 'left'
+      );
+      ctx.restore();
+    }
+  };
+
+  // 4. Optional Word-style flowing body text inside margins (background layer by default)
+  if (!page.bodyLayerFront) {
+    drawSheetBodyText();
   }
 
   // 5. Optional raster paint/fill layer
@@ -319,8 +358,9 @@ export async function renderPageToOffscreenCanvas(
         const sy = (crop.top / 100) * img.naturalHeight;
         const sw = Math.max(1, ((100 - crop.left - crop.right) / 100) * img.naturalWidth);
         const sh = Math.max(1, ((100 - crop.top - crop.bottom) / 100) * img.naturalHeight);
-        ctx.save();
+        const bw = obj.borderWidth ?? 0;
         const r = obj.borderRadius ?? 0;
+        ctx.save();
         if (r > 0) {
           ctx.beginPath();
           ctx.roundRect(obj.x, obj.y, obj.w, obj.h, r);
@@ -330,6 +370,17 @@ export async function renderPageToOffscreenCanvas(
         ctx.scale(obj.flipX ? -1 : 1, obj.flipY ? -1 : 1);
         ctx.drawImage(img, sx, sy, sw, sh, -obj.w / 2, -obj.h / 2, obj.w, obj.h);
         ctx.restore();
+        if (bw > 0) {
+          ctx.save();
+          ctx.strokeStyle = obj.borderColor || '#1A2233';
+          ctx.lineWidth = bw;
+          if (obj.borderStyle === 'dashed') ctx.setLineDash([10, 6]);
+          else if (obj.borderStyle === 'dotted') ctx.setLineDash([2, 6]);
+          ctx.beginPath();
+          ctx.roundRect(obj.x, obj.y, obj.w, obj.h, r);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
     } else if (obj.kind === 'text') {
       if (obj.fillColor && obj.fillColor !== 'transparent') {
@@ -406,6 +457,10 @@ export async function renderPageToOffscreenCanvas(
     ctx.restore();
   }
 
+  if (page.bodyLayerFront) {
+    drawSheetBodyText();
+  }
+
   return { canvas, geom };
 }
 
@@ -430,7 +485,7 @@ export async function exportNotebookAsImage(
     );
     if (blob) {
       const suffix = indices.length > 1 ? `_p${idx + 1}` : '';
-      triggerDownload(blob, `${safeName}${suffix}.${format}`);
+      await triggerDownload(blob, `${safeName}${suffix}.${format}`);
     }
   }
 }
@@ -514,6 +569,17 @@ export async function exportNotebookAsSvg(
         parts.push(
           `<image href="${obj.src}" x="${obj.x}" y="${obj.y}" width="${obj.w}" height="${obj.h}" preserveAspectRatio="none"${opacity}${rot}/>`
         );
+        if (obj.borderWidth && obj.borderWidth > 0) {
+          const dash =
+            obj.borderStyle === 'dashed'
+              ? ' stroke-dasharray="10 6"'
+              : obj.borderStyle === 'dotted'
+                ? ' stroke-dasharray="2 6"'
+                : '';
+          parts.push(
+            `<rect x="${obj.x}" y="${obj.y}" width="${obj.w}" height="${obj.h}" rx="${obj.borderRadius ?? 0}" fill="none" stroke="${escapeXml(obj.borderColor || '#1A2233')}" stroke-width="${obj.borderWidth}"${dash}${opacity}${rot}/>`
+          );
+        }
       } else if (obj.kind === 'text' || obj.kind === 'sticky') {
         const bg = obj.kind === 'sticky' ? obj.bgColor : obj.fillColor;
         const fg = obj.kind === 'sticky' ? obj.textColor : obj.color;
@@ -539,7 +605,7 @@ export async function exportNotebookAsSvg(
 
   parts.push('</svg>');
   const safeName = notebook.title.replace(/[^a-z0-9-_]+/gi, '_').toLowerCase() || 'cuaderno_luma';
-  triggerDownload(
+  await triggerDownload(
     new Blob([parts.join('\n')], { type: 'image/svg+xml;charset=utf-8' }),
     `${safeName}.svg`
   );
@@ -655,7 +721,7 @@ export async function exportNotebookAsPdf(
   );
 
   const safeName = notebook.title.replace(/[^a-z0-9-_]+/gi, '_').toLowerCase() || 'cuaderno_luma';
-  triggerDownload(
+  await triggerDownload(
     new Blob(chunks as BlobPart[], { type: 'application/pdf' }),
     `${safeName}.pdf`
   );

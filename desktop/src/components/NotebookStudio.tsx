@@ -11,12 +11,14 @@ import {
   AlignRight,
   AlignStartHorizontal,
   AlignStartVertical,
+  ArrowDownToLine,
   ArrowUpRight,
+  ArrowUpToLine,
   Bold,
-  Check,
   ChevronLeft,
   ChevronRight,
   Circle,
+  ClipboardPaste,
   Clock,
   CloudUpload,
   Copy,
@@ -35,6 +37,7 @@ import {
   Hexagon,
   Highlighter,
   Image as ImageIcon,
+  ImagePlus,
   Italic,
   Keyboard,
   Layers,
@@ -46,13 +49,14 @@ import {
   Moon,
   MousePointer2,
   PaintBucket,
-  PenTool,
+  Paintbrush,
   Pentagon,
   Plus,
   Printer,
   Redo2,
   RotateCw,
   Ruler,
+  Save,
   Scissors,
   Search,
   Shapes,
@@ -71,6 +75,7 @@ import {
   Underline,
   Undo2,
   Ungroup,
+  Upload,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -131,6 +136,7 @@ import {
 } from '../notebook/exportEngine';
 import { FontPicker } from '../notebook/FontPicker';
 import { BrushPanel } from '../notebook/BrushPanel';
+import { ImageFramePanel } from '../notebook/ImageFramePanel';
 import { LayersPanel } from '../notebook/LayersPanel';
 import { PageSetupPanel } from '../notebook/PageSetupPanel';
 import { ShapeSvgRenderer } from '../notebook/ShapeSvgRenderer';
@@ -157,7 +163,27 @@ interface NotebookStudioProps {
 }
 
 type RibbonTab = 'home' | 'insert' | 'draw' | 'layout' | 'view';
-type SideDrawerTab = 'elements' | 'draw' | 'text' | 'layers' | 'layout' | 'history' | null;
+type SideDrawerTab =
+  | 'elements'
+  | 'frame'
+  | 'draw'
+  | 'text'
+  | 'layers'
+  | 'layout'
+  | 'history'
+  | null;
+
+type ContextMenuTarget =
+  | { kind: 'sheet'; pageX: number; pageY: number }
+  | { kind: 'object'; objectId: string; pageX: number; pageY: number }
+  | { kind: 'multi'; pageX: number; pageY: number }
+  | { kind: 'background'; pageX: number; pageY: number };
+
+interface ContextMenuState {
+  clientX: number;
+  clientY: number;
+  target: ContextMenuTarget;
+}
 
 const STICKERS = [
   { symbol: '✓', label: 'Clave', color: '#15803D', bg: '#DCFCE7' },
@@ -218,7 +244,7 @@ const PLACEHOLDER_TEXTS = new Set([
 ]);
 
 export const NotebookStudio: React.FC<NotebookStudioProps> = ({
-  notebook,
+  notebook: notebookProp,
   viewport,
   prefs,
   compactSplit = false,
@@ -229,6 +255,17 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
   onSyncToDrive,
   syncButtonSlot,
 }) => {
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('luma_notebook_autosave_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [notebook, setNotebook] = useState<LumaNotebook>(notebookProp);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+
   // Navigation & panels
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>('home');
   const [drawerTab, setDrawerTab] = useState<SideDrawerTab>(
@@ -284,8 +321,12 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [selectedTableCell, setSelectedTableCell] = useState<number | null>(null);
   const [cropEditorOpen, setCropEditorOpen] = useState(false);
+  const [isDraggingOrMarquee, setIsDraggingOrMarquee] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
   // Word-style direct sheet typing enabled by default so user can click page & type immediately
   const [documentBodyOpen, setDocumentBodyOpen] = useState(true);
+  const [sheetBodySelected, setSheetBodySelected] = useState(false);
   const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   // Fonts & Modals
@@ -298,7 +339,6 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const [exportScope, setExportScope] = useState<'current' | 'all'>('current');
   const [statusToast, setStatusToast] = useState<string | null>(null);
-  const [saveIndicator, setSaveIndicator] = useState<'saved' | 'saving'>('saved');
 
   // Position Exportar dropdown safely in a fixed portal (never clipped by header overflow)
   const updateExportMenuPos = useCallback(() => {
@@ -347,6 +387,28 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
     };
   }, [exportMenuOpen, updateExportMenuPos]);
 
+  useEffect(() => {
+    if (!contextMenu) return;
+    const closeMenu = (e: MouseEvent) => {
+      if (contextMenuRef.current?.contains(e.target as Node)) return;
+      setContextMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    const onScrollOrResize = () => setContextMenu(null);
+    window.addEventListener('mousedown', closeMenu);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onScrollOrResize);
+    return () => {
+      window.removeEventListener('mousedown', closeMenu);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [contextMenu]);
+
   // Zoom & Pan & Smart Guides
   const [zoom, setZoom] = useState(compactSplit ? 0.56 : 0.72);
   const [spacePressed, setSpacePressed] = useState(false);
@@ -368,6 +430,8 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
   const inkCanvasRef = useRef<HTMLCanvasElement>(null);
   const rasterCanvasRef = useRef<HTMLCanvasElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const replaceImageInputRef = useRef<HTMLInputElement>(null);
+  const replaceTargetIdRef = useRef<string | null>(null);
   const activeStrokeRef = useRef<StrokeCanvasObject | null>(null);
   const rafRedrawRef = useRef<number>(0);
   const isDrawingRef = useRef(false);
@@ -433,14 +497,16 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
     setCropEditorOpen(false);
     setPast([]);
     setFuture([]);
-  }, [notebook.id]);
+    setNotebook(notebookProp);
+    setHasUnsavedChanges(false);
+  }, [notebookProp.id]);
 
-  // Brief autosave indicator feedback whenever notebook updates
+  // Keep local notebook in sync with parent updates when Autoguardado is active
   useEffect(() => {
-    setSaveIndicator('saving');
-    const t = window.setTimeout(() => setSaveIndicator('saved'), 420);
-    return () => window.clearTimeout(t);
-  }, [notebook.updatedAt]);
+    if (notebookProp.id === notebook.id && autoSaveEnabled && !hasUnsavedChanges && notebookProp !== notebook) {
+      setNotebook(notebookProp);
+    }
+  }, [notebookProp, autoSaveEnabled, hasUnsavedChanges, notebook]);
 
   const showToast = useCallback((msg: string) => {
     setStatusToast(msg);
@@ -448,6 +514,41 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
       setStatusToast((curr) => (curr === msg ? null : curr));
     }, 2600);
   }, []);
+
+  const emitNotebookChange = useCallback(
+    (next: LumaNotebook) => {
+      setNotebook(next);
+      if (autoSaveEnabled) {
+        onChangeNotebook(next);
+        setHasUnsavedChanges(false);
+      } else {
+        setHasUnsavedChanges(true);
+      }
+    },
+    [autoSaveEnabled, onChangeNotebook]
+  );
+
+  const handleManualSave = useCallback(() => {
+    onChangeNotebook(notebook);
+    setHasUnsavedChanges(false);
+    showToast('Cuaderno guardado');
+  }, [notebook, onChangeNotebook, showToast]);
+
+  const handleToggleAutoSave = useCallback(() => {
+    setAutoSaveEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('luma_notebook_autosave_v1', String(next));
+      } catch {
+        // ignore storage failure
+      }
+      if (next && hasUnsavedChanges) {
+        onChangeNotebook(notebook);
+        setHasUnsavedChanges(false);
+      }
+      return next;
+    });
+  }, [hasUnsavedChanges, notebook, onChangeNotebook]);
 
   // Selected objects helpers
   const selectedObjects = useMemo(
@@ -532,7 +633,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
       if (options?.recordLabel) {
         pushHistorySnapshot(options.recordLabel);
       }
-      onChangeNotebook({
+      emitNotebookChange({
         ...notebook,
         pages: nextPages,
         activePageIndex:
@@ -542,7 +643,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
         updatedAt: Date.now(),
       });
     },
-    [notebook, onChangeNotebook, pushHistorySnapshot]
+    [notebook, emitNotebookChange, pushHistorySnapshot]
   );
 
   const commitActivePageObjects = useCallback(
@@ -567,7 +668,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
 
   const updatePageSetup = useCallback(
     (patch: Partial<NotebookPageSetup>) => {
-      onChangeNotebook({
+      emitNotebookChange({
         ...notebook,
         pageSetup: {
           ...pageSetup,
@@ -577,7 +678,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
         updatedAt: Date.now(),
       });
     },
-    [notebook, pageSetup, onChangeNotebook]
+    [notebook, pageSetup, emitNotebookChange]
   );
 
   const handleUndo = useCallback(() => {
@@ -592,13 +693,13 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
     };
     setPast((p) => p.slice(0, -1));
     setFuture((f) => [currentSnap, ...f]);
-    onChangeNotebook({
+    emitNotebookChange({
       ...notebook,
       pages: prevSnap.pages,
       activePageIndex: Math.min(prevSnap.activePageIndex, prevSnap.pages.length - 1),
       updatedAt: Date.now(),
     });
-  }, [past, notebook, onChangeNotebook]);
+  }, [past, notebook, emitNotebookChange]);
 
   const handleRedo = useCallback(() => {
     if (future.length === 0) return;
@@ -612,13 +713,13 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
     };
     setFuture((f) => f.slice(1));
     setPast((p) => [...p, currentSnap]);
-    onChangeNotebook({
+    emitNotebookChange({
       ...notebook,
       pages: nextSnap.pages,
       activePageIndex: Math.min(nextSnap.activePageIndex, nextSnap.pages.length - 1),
       updatedAt: Date.now(),
     });
-  }, [future, notebook, onChangeNotebook]);
+  }, [future, notebook, emitNotebookChange]);
 
   const jumpToPast = (index: number) => {
     const target = past[index];
@@ -633,7 +734,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
     const movedToFuture = [...past.slice(index + 1), currentSnap];
     setPast(past.slice(0, index));
     setFuture([...movedToFuture.reverse(), ...future]);
-    onChangeNotebook({
+    emitNotebookChange({
       ...notebook,
       pages: target.pages,
       activePageIndex: Math.min(target.activePageIndex, target.pages.length - 1),
@@ -653,7 +754,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
     };
     setPast([...past, currentSnap, ...future.slice(0, index)]);
     setFuture(future.slice(index + 1));
-    onChangeNotebook({
+    emitNotebookChange({
       ...notebook,
       pages: target.pages,
       activePageIndex: Math.min(target.activePageIndex, target.pages.length - 1),
@@ -947,6 +1048,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
             borderRadius: 6,
           };
           addObject(obj, 'Insertar imagen');
+          setDrawerTab('frame');
           showToast(`Imagen «${obj.name}» insertada`);
         };
         img.src = src;
@@ -954,6 +1056,49 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
       reader.readAsDataURL(file);
     },
     [addObject, geom.w, marginsPx.left, marginsPx.right, marginsPx.top, showToast]
+  );
+
+  const triggerReplaceImage = useCallback((imageId: string) => {
+    replaceTargetIdRef.current = imageId;
+    replaceImageInputRef.current?.click();
+  }, []);
+
+  const handleReplaceImageFile = useCallback(
+    (file: File) => {
+      const targetId = replaceTargetIdRef.current;
+      replaceTargetIdRef.current = null;
+      if (!targetId || !file.type.startsWith('image/')) return;
+      const existing = activePage.objects.find(
+        (o): o is ImageCanvasObject => o.id === targetId && o.kind === 'image'
+      );
+      if (!existing) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const src = String(reader.result || '');
+        const img = new Image();
+        img.onload = () => {
+          const ratio = img.naturalHeight / Math.max(1, img.naturalWidth);
+          const nextH = Math.max(24, Math.round(existing.w * ratio));
+          updateObject(
+            targetId,
+            {
+              src,
+              alt: file.name,
+              name: file.name.replace(/\.[^.]+$/, '') || existing.name,
+              naturalWidth: img.naturalWidth,
+              naturalHeight: img.naturalHeight,
+              h: nextH,
+              crop: { top: 0, right: 0, bottom: 0, left: 0 },
+            },
+            true
+          );
+          showToast('Imagen reemplazada');
+        };
+        img.src = src;
+      };
+      reader.readAsDataURL(file);
+    },
+    [activePage.objects, showToast, updateObject]
   );
 
   /* --------------------------------------------------------------------------
@@ -1049,6 +1194,30 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
     );
     showToast('Grupo separado');
   }, [selectedIds, activePage.objects, commitActivePageObjects, showToast]);
+
+  const bringToFront = useCallback(
+    (ids?: string[]) => {
+      const targetIds = ids && ids.length > 0 ? ids : selectedIds;
+      if (targetIds.length === 0) return;
+      const selSet = new Set(targetIds);
+      const rest = activePage.objects.filter((o) => !selSet.has(o.id));
+      const chosen = activePage.objects.filter((o) => selSet.has(o.id));
+      commitActivePageObjects([...rest, ...chosen], 'Traer al frente');
+    },
+    [activePage.objects, commitActivePageObjects, selectedIds]
+  );
+
+  const sendToBack = useCallback(
+    (ids?: string[]) => {
+      const targetIds = ids && ids.length > 0 ? ids : selectedIds;
+      if (targetIds.length === 0) return;
+      const selSet = new Set(targetIds);
+      const rest = activePage.objects.filter((o) => !selSet.has(o.id));
+      const chosen = activePage.objects.filter((o) => selSet.has(o.id));
+      commitActivePageObjects([...chosen, ...rest], 'Enviar atrás');
+    },
+    [activePage.objects, commitActivePageObjects, selectedIds]
+  );
 
   const alignSelected = (
     alignment: 'left' | 'centerH' | 'right' | 'top' | 'middleV' | 'bottom'
@@ -1313,6 +1482,28 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
   }, [geom.w, geom.h, pageSetup.showRulers]);
 
   useEffect(() => {
+    if (selectedIds.length > 0 && sheetBodySelected) {
+      setSheetBodySelected(false);
+    }
+  }, [selectedIds.length, sheetBodySelected]);
+
+  useEffect(() => {
+    if (
+      documentBodyOpen &&
+      activePage.bodyVisible !== false &&
+      !activePage.bodyLocked &&
+      tool === 'select' &&
+      !editingId &&
+      selectedIds.length === 0
+    ) {
+      const raf = window.requestAnimationFrame(() => {
+        bodyTextareaRef.current?.focus({ preventScroll: true });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [notebook.id, notebook.activePageIndex, documentBodyOpen, tool, activePage.bodyVisible, activePage.bodyLocked]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isInput =
@@ -1324,6 +1515,12 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
 
       if (e.code === 'Space' && !isInput) {
         setSpacePressed(true);
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleManualSave();
+        return;
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
@@ -1352,7 +1549,14 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
       } else if (mod && k === 'a') {
         e.preventDefault();
         setSelectedIds(
-          activePage.objects.filter((o) => o.visible !== false && !o.locked).map((o) => o.id)
+          activePage.objects
+            .filter(
+              (o) =>
+                o.visible !== false &&
+                !o.locked &&
+                !(o.kind === 'stroke' && o.tool === 'eraser')
+            )
+            .map((o) => o.id)
         );
       } else if (mod && k === 'c') {
         if (selectedIds.length > 0) {
@@ -1461,6 +1665,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
     fitPageToScreen,
     commitActivePageObjects,
     insertImageFile,
+    handleManualSave,
   ]);
 
   /* --------------------------------------------------------------------------
@@ -1669,11 +1874,16 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
 
     // Marquee selection on empty page background
     if (tool === 'select' || tool === 'marquee') {
+      setContextMenu(null);
+      if (e.button !== 0) return;
+      window.getSelection()?.removeAllRanges();
+      bodyTextareaRef.current?.blur();
       if (!e.shiftKey) {
         setSelectedIds([]);
       }
       setEditingId(null);
       setCropEditorOpen(false);
+      setIsDraggingOrMarquee(true);
       marqueeStartRef.current = pt;
       setMarqueeRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -1958,6 +2168,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
 
   const handlePagePointerUp = () => {
     panDragRef.current = null;
+    setIsDraggingOrMarquee(false);
 
     // Commit finished brush OR transparent-paint eraser stroke
     if (isDrawingRef.current && activeStrokeRef.current) {
@@ -1998,23 +2209,34 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
       return;
     }
 
-    // Commit marquee selection
+    // Commit marquee selection (strictly objects contained within the drawn rectangle)
     if (marqueeStartRef.current && marqueeRect) {
       marqueeStartRef.current = null;
       if (marqueeRect.w > 4 || marqueeRect.h > 4) {
+        const tol = 2;
         const hitIds = activePage.objects
           .filter((o) => {
             if (o.visible === false || o.locked) return false;
+            if (o.kind === 'stroke' && o.tool === 'eraser') return false;
             const b = getObjectBounds(o);
             return (
-              b.x < marqueeRect.x + marqueeRect.w &&
-              b.x + b.w > marqueeRect.x &&
-              b.y < marqueeRect.y + marqueeRect.h &&
-              b.y + b.h > marqueeRect.y
+              b.x >= marqueeRect.x - tol &&
+              b.y >= marqueeRect.y - tol &&
+              b.x + b.w <= marqueeRect.x + marqueeRect.w + tol &&
+              b.y + b.h <= marqueeRect.y + marqueeRect.h + tol
             );
           })
           .map((o) => o.id);
         setSelectedIds(expandSelectionWithGroups(hitIds));
+      } else if (
+        tool === 'select' &&
+        documentBodyOpen &&
+        activePage.bodyVisible !== false &&
+        !activePage.bodyLocked
+      ) {
+        window.requestAnimationFrame(() => {
+          bodyTextareaRef.current?.focus({ preventScroll: true });
+        });
       }
       setMarqueeRect(null);
       return;
@@ -2054,10 +2276,17 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
     clickToEditId?: string
   ) => {
     e.stopPropagation();
+    window.getSelection()?.removeAllRanges();
+    bodyTextareaRef.current?.blur();
+    setIsDraggingOrMarquee(true);
+
     const targetObjs = activePage.objects.filter(
       (o) => idsToTransform.includes(o.id) && !o.locked
     );
-    if (targetObjs.length === 0) return;
+    if (targetObjs.length === 0) {
+      setIsDraggingOrMarquee(false);
+      return;
+    }
 
     let minX = Infinity;
     let minY = Infinity;
@@ -2185,6 +2414,18 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
         }}
         className="hidden"
       />
+      {/* Hidden image replacer */}
+      <input
+        ref={replaceImageInputRef}
+        type="file"
+        accept="image/*"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) handleReplaceImageFile(file);
+        }}
+        className="hidden"
+      />
 
       {/* =====================================================================
        * TOP WORD-STYLE TABBED RIBBON (Inicio, Insertar, Dibujo, Diseño, Vista)
@@ -2205,18 +2446,58 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
             <input
               value={notebook.title}
               onChange={(e) =>
-                onChangeNotebook({ ...notebook, title: e.target.value, updatedAt: Date.now() })
+                emitNotebookChange({ ...notebook, title: e.target.value, updatedAt: Date.now() })
               }
               aria-label="Título del cuaderno"
               className="h-7 px-2 rounded-md bg-transparent hover:bg-[var(--luma-bg)] focus:bg-[var(--luma-bg)] border border-transparent focus:border-[var(--luma-accent)] text-xs font-bold outline-none w-[160px] sm:w-[210px] truncate"
             />
-            <span
-              aria-live="polite"
-              className="hidden sm:inline-flex items-center gap-1 text-[11px] text-[var(--luma-ink-muted)] whitespace-nowrap shrink-0"
-            >
-              <Check className="w-3 h-3 text-emerald-500" />
-              {saveIndicator === 'saving' ? 'Guardando...' : 'Guardado'}
-            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoSaveEnabled}
+                aria-label="Autoguardado"
+                title={
+                  autoSaveEnabled
+                    ? 'Autoguardado activado (clic para desactivar)'
+                    : 'Autoguardado desactivado (clic para activar)'
+                }
+                onClick={handleToggleAutoSave}
+                className="h-7 px-2 rounded-md border border-[var(--luma-border)] bg-[var(--luma-bg)] hover:bg-[var(--luma-surface-alt)] inline-flex items-center gap-2 text-[11px] font-medium whitespace-nowrap transition-colors"
+              >
+                <span className="text-[var(--luma-ink)]">Autoguardado</span>
+                <span
+                  aria-hidden="true"
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                    autoSaveEnabled
+                      ? 'bg-[var(--luma-accent)]'
+                      : 'bg-[var(--luma-border)]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-sm transition-transform ${
+                      autoSaveEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </span>
+              </button>
+
+              {!autoSaveEnabled && (
+                <button
+                  type="button"
+                  onClick={handleManualSave}
+                  title="Guardar cambios (Ctrl+S)"
+                  className={`h-7 px-2 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                    hasUnsavedChanges
+                      ? 'border-[var(--luma-accent)] bg-[var(--luma-accent)] text-[var(--luma-on-accent)]'
+                      : 'border-[var(--luma-border)] bg-[var(--luma-bg)] text-[var(--luma-ink-muted)] hover:text-[var(--luma-ink)]'
+                  }`}
+                >
+                  <Save className="w-3 h-3" />
+                  <span>Guardar</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {/* 5 Word-Style Ribbon Tabs */}
@@ -2887,7 +3168,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
               <select
                 value={notebook.pageSize}
                 onChange={(e) =>
-                  onChangeNotebook({
+                  emitNotebookChange({
                     ...notebook,
                     pageSize: e.target.value as NotebookPageSize,
                     updatedAt: Date.now(),
@@ -3002,11 +3283,19 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
           {(
             [
               { id: 'select', label: 'Sel.', icon: <MousePointer2 className="w-4 h-4" />, action: () => setTool('select') },
-              { id: 'marquee', label: 'Marco', icon: <SquareDashedMousePointer className="w-4 h-4" />, action: () => setTool('marquee') },
+              {
+                id: 'marquee',
+                label: 'Marco',
+                icon: <SquareDashedMousePointer className="w-4 h-4" />,
+                action: () => {
+                  setTool('marquee');
+                  setDrawerTab('frame');
+                },
+              },
               {
                 id: 'pen',
                 label: 'Pincel',
-                icon: <PenTool className="w-4 h-4" />,
+                icon: <Paintbrush className="w-4 h-4" />,
                 action: () => {
                   setTool('pen');
                   setDrawerTab('draw');
@@ -3069,10 +3358,11 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
 
           <div className="w-7 h-px bg-[var(--luma-border)] my-1" />
 
-          {/* Drawer Toggles: Elementos, Capas, Diseño, Historial */}
+          {/* Drawer Toggles: Elementos, Marco, Capas, Diseño, Historial */}
           {(
             [
               { id: 'elements', label: 'Elem.', icon: <Shapes className="w-4 h-4" /> },
+              { id: 'frame', label: 'Imagen', icon: <ImageIcon className="w-4 h-4" /> },
               { id: 'layers', label: 'Capas', icon: <Layers className="w-4 h-4" /> },
               { id: 'layout', label: 'Página', icon: <LayoutTemplate className="w-4 h-4" /> },
               { id: 'history', label: 'Hist.', icon: <Clock className="w-4 h-4" /> },
@@ -3099,10 +3389,32 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
           })}
         </aside>
 
-        {/* Collapsible Context Drawer (Brush / Elements / Text / Layers / Page Setup / History) */}
+        {/* Collapsible Context Drawer (Brush / Image Frame / Elements / Text / Layers / Page Setup / History) */}
         {drawerTab && (
           <aside className="w-[258px] shrink-0 border-r border-[var(--luma-border)] bg-[var(--luma-surface)] p-3 overflow-y-auto z-10">
-            {drawerTab === 'draw' && (
+            {(drawerTab === 'frame' || (drawerTab === 'draw' && tool === 'marquee')) && (
+              <ImageFramePanel
+                selectedImage={selectedImageObj}
+                selectedCount={selectedObjects.length}
+                pageWidth={geom.w}
+                pageHeight={geom.h}
+                margins={marginsPx}
+                tool={tool}
+                onSelectMarqueeTool={() => setTool('marquee')}
+                onInsertImage={() => imageInputRef.current?.click()}
+                onReplaceImage={triggerReplaceImage}
+                onUpdateImage={(id, patch, recordUndo) =>
+                  updateObject(id, patch, recordUndo)
+                }
+                onAlign={alignSelected}
+                onBringToFront={() => bringToFront()}
+                onSendToBack={() => sendToBack()}
+                onDuplicate={duplicateSelected}
+                onDelete={deleteSelected}
+              />
+            )}
+
+            {drawerTab === 'draw' && tool !== 'marquee' && (
               <BrushPanel
                 tool={tool}
                 toolsState={toolsState}
@@ -3118,13 +3430,68 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
               <LayersPanel
                 objects={activePage.objects}
                 selectedIds={selectedIds}
-                onSelectIds={(ids) => setSelectedIds(expandSelectionWithGroups(ids))}
+                onSelectIds={(ids) => {
+                  if (ids.length > 0) setSheetBodySelected(false);
+                  setSelectedIds(expandSelectionWithGroups(ids));
+                }}
                 onUpdateObject={updateObject}
                 onReorderObjects={(next, label) => commitActivePageObjects(next, label)}
                 onDuplicateSelected={duplicateSelected}
                 onDeleteSelected={deleteSelected}
                 onGroupSelected={groupSelected}
                 onUngroupSelected={ungroupSelected}
+                sheetBodyLayer={{
+                  text: activePage.bodyText ?? '',
+                  name: activePage.bodyLayerName,
+                  visible: activePage.bodyVisible !== false,
+                  locked: Boolean(activePage.bodyLocked),
+                  opacity: activePage.bodyOpacity ?? 1,
+                  inFront: Boolean(activePage.bodyLayerFront),
+                  selected: sheetBodySelected && selectedIds.length === 0,
+                  fontColor: activeBodyStyle.color,
+                }}
+                onSelectSheetBody={() => {
+                  setSelectedIds([]);
+                  setEditingId(null);
+                  setCropEditorOpen(false);
+                  setSheetBodySelected(true);
+                  setDocumentBodyOpen(true);
+                  if (activePage.bodyVisible !== false && !activePage.bodyLocked) {
+                    window.requestAnimationFrame(() => {
+                      bodyTextareaRef.current?.focus({ preventScroll: true });
+                    });
+                  }
+                }}
+                onUpdateSheetBody={(patch, recordUndo) => {
+                  const pagePatch: Partial<NotebookPage> = {};
+                  if ('name' in patch) pagePatch.bodyLayerName = patch.name;
+                  if ('visible' in patch) pagePatch.bodyVisible = patch.visible;
+                  if ('locked' in patch) pagePatch.bodyLocked = patch.locked;
+                  if ('opacity' in patch) pagePatch.bodyOpacity = patch.opacity;
+                  if ('inFront' in patch) pagePatch.bodyLayerFront = patch.inFront;
+                  updateActivePage(
+                    pagePatch,
+                    recordUndo ? 'Actualizar capa de texto de hoja' : undefined
+                  );
+                }}
+                onDuplicateSheetBody={() => {
+                  const txt = activePage.bodyText ?? '';
+                  if (!txt.trim()) return;
+                  addTextBox({
+                    text: txt,
+                    fontFamily: activeBodyStyle.fontFamily,
+                    fontSize: activeBodyStyle.fontSize,
+                    bold: activeBodyStyle.bold,
+                    italic: activeBodyStyle.italic,
+                    color: activeBodyStyle.color,
+                    align: activeBodyStyle.align,
+                    lineHeight: activeBodyStyle.lineHeight,
+                  });
+                }}
+                onClearSheetBody={() => {
+                  if (!(activePage.bodyText ?? '').trim()) return;
+                  updateActivePage({ bodyText: '' }, 'Limpiar texto de la hoja');
+                }}
               />
             )}
 
@@ -3134,7 +3501,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                 setup={pageSetup}
                 page={activePage}
                 onChangePageSize={(sz) =>
-                  onChangeNotebook({ ...notebook, pageSize: sz, updatedAt: Date.now() })
+                  emitNotebookChange({ ...notebook, pageSize: sz, updatedAt: Date.now() })
                 }
                 onUpdateSetup={updatePageSetup}
                 onUpdatePage={(patch) => updateActivePage(patch, 'Cambiar estilo de hoja')}
@@ -3557,6 +3924,14 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
           {/* Scrollable Artboard Workspace */}
           <div
             ref={viewportScrollRef}
+            onPointerDown={(e) => {
+              if (e.button === 0 && !pageContainerRef.current?.contains(e.target as Node)) {
+                setSelectedIds([]);
+                setEditingId(null);
+                setCropEditorOpen(false);
+                setContextMenu(null);
+              }
+            }}
             onWheel={handleViewportWheel}
             onTouchMove={handleTouchMovePinch}
             onTouchEnd={() => {
@@ -3608,6 +3983,16 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                       setEraserCursorPos(null);
                       setIsErasingNow(false);
                     }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const pt = clientToPage(e.clientX, e.clientY);
+                      setContextMenu({
+                        clientX: e.clientX,
+                        clientY: e.clientY,
+                        target: { kind: 'background', pageX: pt.x, pageY: pt.y },
+                      });
+                    }}
                     style={{
                       width: geom.w,
                       height: geom.h,
@@ -3617,6 +4002,8 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                       ...paperPatternStyle,
                     }}
                     className={`luma-editing-canvas-zone relative overflow-hidden ${
+                      isDraggingOrMarquee || tool === 'marquee' ? 'select-none' : ''
+                    } ${
                       tool === 'pan' || spacePressed
                         ? 'cursor-grab'
                         : tool === 'eraser'
@@ -3650,17 +4037,22 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                       />
                     )}
 
-                    {/* Word-Style Visible Margin Guides */}
+                    {/* Subtle Word-Style Corner Margin Marks (only when explicitly enabled) */}
                     {pageSetup.showMarginGuides && (
                       <div
-                        className="absolute pointer-events-none border border-dashed border-blue-500/35"
+                        className="absolute pointer-events-none"
                         style={{
                           top: marginsPx.top,
                           left: marginsPx.left,
                           right: marginsPx.right,
                           bottom: marginsPx.bottom,
                         }}
-                      />
+                      >
+                        <span className="absolute -top-px -left-px w-2.5 h-2.5 border-t border-l border-slate-400/50" />
+                        <span className="absolute -top-px -right-px w-2.5 h-2.5 border-t border-r border-slate-400/50" />
+                        <span className="absolute -bottom-px -left-px w-2.5 h-2.5 border-b border-l border-slate-400/50" />
+                        <span className="absolute -bottom-px -right-px w-2.5 h-2.5 border-b border-r border-slate-400/50" />
+                      </div>
                     )}
 
                     {/* Header / Footer / Page Numbers */}
@@ -3695,7 +4087,8 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                     )}
 
                     {/* Direct Word-Style Flowing Document Body (enabled by default so you type right on the sheet!) */}
-                    {(documentBodyOpen || Boolean(activePage.bodyText?.trim())) && (
+                    {(documentBodyOpen || Boolean(activePage.bodyText?.trim())) &&
+                      activePage.bodyVisible !== false && (
                       <div
                         style={{
                           position: 'absolute',
@@ -3706,8 +4099,12 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                           paddingLeft: Math.round(pageSetup.indentMm * geom.pxPerMm),
                           columnCount: pageSetup.columns,
                           columnGap: 28,
+                          opacity: activePage.bodyOpacity ?? 1,
+                          zIndex: activePage.bodyLayerFront ? 15 : undefined,
                           pointerEvents:
                             documentBodyOpen &&
+                            !activePage.bodyLocked &&
+                            !isDraggingOrMarquee &&
                             !isDrawingToolActive &&
                             tool !== 'marquee' &&
                             tool !== 'pan' &&
@@ -3718,6 +4115,8 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                         onPointerDown={(e) => {
                           if (
                             documentBodyOpen &&
+                            !activePage.bodyLocked &&
+                            !isDraggingOrMarquee &&
                             !isDrawingToolActive &&
                             tool !== 'marquee' &&
                             tool !== 'pan' &&
@@ -3725,11 +4124,15 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                           ) {
                             e.stopPropagation();
                             setSelectedIds([]);
+                            setSheetBodySelected(true);
                             setEditingId(null);
+                            setCropEditorOpen(false);
+                            setContextMenu(null);
                           }
                         }}
                       >
                         {documentBodyOpen &&
+                        !activePage.bodyLocked &&
                         !isDrawingToolActive &&
                         tool !== 'marquee' &&
                         tool !== 'pan' &&
@@ -3738,6 +4141,12 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                             ref={bodyTextareaRef}
                             value={activePage.bodyText ?? ''}
                             onChange={(e) => updateActivePage({ bodyText: e.target.value })}
+                            onFocus={() => {
+                              setSelectedIds([]);
+                              setSheetBodySelected(true);
+                              setEditingId(null);
+                              setCropEditorOpen(false);
+                            }}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter' && activeBodyStyle.listType !== 'none') {
                                 e.preventDefault();
@@ -3758,11 +4167,30 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                                 });
                               }
                             }}
-                            onPointerDown={(e) => e.stopPropagation()}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              setSelectedIds([]);
+                              setEditingId(null);
+                              setCropEditorOpen(false);
+                              setContextMenu(null);
+                            }}
                             onMouseDown={(e) => e.stopPropagation()}
                             onClick={(e) => e.stopPropagation()}
-                            placeholder="Empieza a escribir directamente en la hoja (como en Word)..."
-                            className="w-full h-full bg-transparent resize-none outline-none select-text"
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const pt = clientToPage(e.clientX, e.clientY);
+                              setSelectedIds([]);
+                              setEditingId(null);
+                              setContextMenu({
+                                clientX: e.clientX,
+                                clientY: e.clientY,
+                                target: { kind: 'sheet', pageX: pt.x, pageY: pt.y },
+                              });
+                            }}
+                            className={`w-full h-full bg-transparent border-0 resize-none outline-none focus:outline-none focus:ring-0 shadow-none ${
+                              isDraggingOrMarquee ? 'select-none pointer-events-none' : 'select-text cursor-text'
+                            }`}
                             style={{
                               fontFamily: resolveFontFamilyCss(activeBodyStyle.fontFamily),
                               fontSize: activeBodyStyle.fontSize,
@@ -3776,6 +4204,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                                   .filter(Boolean)
                                   .join(' ') || 'none',
                               color: activeBodyStyle.color,
+                              caretColor: activeBodyStyle.color || '#1A2233',
                               backgroundColor:
                                 activeBodyStyle.highlightColor &&
                                 activeBodyStyle.highlightColor !== 'transparent'
@@ -3837,6 +4266,11 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                       return (
                         <div
                           key={obj.id}
+                          onMouseDown={(e) => {
+                            if (!isEditing && e.button === 0) {
+                              e.preventDefault();
+                            }
+                          }}
                           onPointerDown={(e) => {
                             if (isDrawingToolActive || tool === 'pan' || spacePressed) return;
                             if (isEditing) {
@@ -3844,6 +4278,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                               return;
                             }
                             e.stopPropagation();
+                            setContextMenu(null);
 
                             const wasAlreadyOnlySelected =
                               isSel && selectedIds.length === 1 && !e.shiftKey;
@@ -3861,6 +4296,15 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                             setSelectedIds(nextSel);
                             setEditingId(null);
 
+                            if (obj.kind === 'image' && nextSel.length === 1) {
+                              setDrawerTab('frame');
+                            }
+
+                            if (e.button !== 0) return;
+
+                            window.getSelection()?.removeAllRanges();
+                            bodyTextareaRef.current?.blur();
+
                             if (!obj.locked) {
                               beginTransform(
                                 e,
@@ -3870,6 +4314,28 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                                 wasAlreadyOnlySelected && isTextEditable ? obj.id : undefined
                               );
                             }
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const pt = clientToPage(e.clientX, e.clientY);
+                            if (selectedIds.length > 1 && isSel) {
+                              setContextMenu({
+                                clientX: e.clientX,
+                                clientY: e.clientY,
+                                target: { kind: 'multi', pageX: pt.x, pageY: pt.y },
+                              });
+                              return;
+                            }
+                            if (!isSel) {
+                              setSelectedIds(expandSelectionWithGroups([obj.id]));
+                              setEditingId(null);
+                            }
+                            setContextMenu({
+                              clientX: e.clientX,
+                              clientY: e.clientY,
+                              target: { kind: 'object', objectId: obj.id, pageX: pt.x, pageY: pt.y },
+                            });
                           }}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
@@ -3890,15 +4356,21 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                             transform: obj.rotation ? `rotate(${obj.rotation}deg)` : undefined,
                             pointerEvents: isDrawingToolActive ? 'none' : 'auto',
                           }}
-                          className={`${isSel ? 'ring-1 ring-blue-500/80' : 'hover:ring-1 hover:ring-blue-400/50'} ${
-                            obj.locked ? 'cursor-not-allowed' : 'cursor-move'
-                          }`}
+                          className={`${!isEditing ? 'select-none' : ''} ${
+                            isSel ? 'ring-1 ring-blue-500/80' : 'hover:ring-1 hover:ring-blue-400/50'
+                          } ${obj.locked ? 'cursor-not-allowed' : 'cursor-move'}`}
                         >
                           {/* 1. Image Object */}
                           {obj.kind === 'image' && (
                             <div
                               className="w-full h-full overflow-hidden"
-                              style={{ borderRadius: obj.borderRadius ?? 0 }}
+                              style={{
+                                borderRadius: obj.borderRadius ?? 0,
+                                border:
+                                  obj.borderWidth && obj.borderWidth > 0
+                                    ? `${obj.borderWidth}px ${obj.borderStyle || 'solid'} ${obj.borderColor || '#1A2233'}`
+                                    : undefined,
+                              }}
                             >
                               <img
                                 src={obj.src}
@@ -4255,7 +4727,7 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        onChangeNotebook({ ...notebook, activePageIndex: idx });
+                        emitNotebookChange({ ...notebook, activePageIndex: idx });
                         setSelectedIds([]);
                       }}
                       className="whitespace-nowrap"
@@ -4380,6 +4852,623 @@ export const NotebookStudio: React.FC<NotebookStudioProps> = ({
         open={shortcutsOpen}
         onClose={() => setShortcutsOpen(false)}
       />
+
+      {/* Word-Style Right-Click Context Menu */}
+      {contextMenu &&
+        typeof document !== 'undefined' &&
+        (() => {
+          const menuW = 248;
+          const menuH = 340;
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const left = Math.max(8, Math.min(contextMenu.clientX, vw - menuW - 8));
+          const top = Math.max(8, Math.min(contextMenu.clientY, vh - menuH - 8));
+
+          const ctxTarget = contextMenu.target;
+          const targetObj =
+            ctxTarget.kind === 'object'
+              ? activePage.objects.find((o) => o.id === ctxTarget.objectId) ?? null
+              : null;
+
+          const menuFonts = [
+            'Plus Jakarta Sans',
+            'Literata',
+            'Playfair Display',
+            'Montserrat',
+            'Caveat',
+            'JetBrains Mono',
+          ];
+
+          const runSheetClipboard = async (mode: 'copy' | 'cut' | 'paste') => {
+            const ta = bodyTextareaRef.current;
+            setContextMenu(null);
+            if (!ta) return;
+            const start = ta.selectionStart ?? 0;
+            const end = ta.selectionEnd ?? 0;
+            const val = activePage.bodyText ?? '';
+            const selected = val.slice(start, end);
+
+            if (mode === 'copy') {
+              const textToCopy = selected || val;
+              if (textToCopy && navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(textToCopy).catch(() => undefined);
+                showToast('Texto copiado');
+              }
+            } else if (mode === 'cut') {
+              if (selected) {
+                if (navigator.clipboard?.writeText) {
+                  await navigator.clipboard.writeText(selected).catch(() => undefined);
+                }
+                updateActivePage({ bodyText: val.slice(0, start) + val.slice(end) }, 'Cortar texto');
+                showToast('Texto cortado');
+              }
+            } else if (mode === 'paste') {
+              if (navigator.clipboard?.readText) {
+                try {
+                  const clip = await navigator.clipboard.readText();
+                  if (clip) {
+                    updateActivePage(
+                      { bodyText: val.slice(0, start) + clip + val.slice(end) },
+                      'Pegar texto'
+                    );
+                    showToast('Texto pegado');
+                  }
+                } catch {
+                  pasteFromSharedClipboard();
+                }
+              }
+            }
+          };
+
+          const isTextContext =
+            contextMenu.target.kind === 'sheet' || targetObj?.kind === 'text';
+
+          return createPortal(
+            <div
+              ref={contextMenuRef}
+              role="menu"
+              style={{ position: 'fixed', top, left, width: menuW, zIndex: 10000 }}
+              onContextMenu={(e) => e.preventDefault()}
+              className="luma-dropdown-reveal rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] text-[var(--luma-ink)] shadow-2xl p-1.5 text-xs space-y-1 max-h-[82vh] overflow-y-auto"
+            >
+              {/* TEXT CONTEXT (Sheet body OR floating Text box) */}
+              {isTextContext && (
+                <>
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--luma-ink-muted)]">
+                    Formato de texto
+                  </div>
+                  <div className="px-1.5 pb-1 flex items-center gap-1">
+                    <select
+                      value={targetObj?.kind === 'text' ? targetObj.fontFamily : activeBodyStyle.fontFamily}
+                      onChange={(e) => {
+                        const fam = e.target.value;
+                        if (targetObj?.kind === 'text') {
+                          updateObject(targetObj.id, { fontFamily: fam }, true);
+                        } else {
+                          applyTypographyPatch({ fontFamily: fam });
+                        }
+                      }}
+                      aria-label="Tipografía"
+                      className="flex-1 h-7 px-1.5 rounded border border-[var(--luma-border)] bg-[var(--luma-bg)] text-[11px] outline-none"
+                    >
+                      {menuFonts.map((f) => (
+                        <option key={f} value={f}>
+                          {f}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={targetObj?.kind === 'text' ? targetObj.fontSize : activeBodyStyle.fontSize}
+                      onChange={(e) => {
+                        const sz = Number(e.target.value);
+                        if (targetObj?.kind === 'text') {
+                          updateObject(targetObj.id, { fontSize: sz }, true);
+                        } else {
+                          applyTypographyPatch({ fontSize: sz });
+                        }
+                      }}
+                      aria-label="Tamaño de fuente"
+                      className="w-16 h-7 px-1 rounded border border-[var(--luma-border)] bg-[var(--luma-bg)] font-mono text-[11px] tabular-nums outline-none"
+                    >
+                      {[12, 14, 16, 18, 20, 24, 28, 32, 40].map((s) => (
+                        <option key={s} value={s}>
+                          {s} px
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="px-1.5 pb-1 flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (targetObj?.kind === 'text') {
+                          updateObject(targetObj.id, { bold: !targetObj.bold }, true);
+                        } else {
+                          applyTypographyPatch({ bold: !activeBodyStyle.bold });
+                        }
+                      }}
+                      className={`flex-1 h-7 rounded border flex items-center justify-center gap-1 ${
+                        (targetObj?.kind === 'text' ? targetObj.bold : activeBodyStyle.bold)
+                          ? 'border-[var(--luma-accent)] bg-[var(--luma-accent-soft)] text-[var(--luma-accent)] font-bold'
+                          : 'border-[var(--luma-border)] bg-[var(--luma-bg)]'
+                      }`}
+                    >
+                      <Bold className="w-3.5 h-3.5" />
+                      <span>Negrita</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (targetObj?.kind === 'text') {
+                          updateObject(targetObj.id, { italic: !targetObj.italic }, true);
+                        } else {
+                          applyTypographyPatch({ italic: !activeBodyStyle.italic });
+                        }
+                      }}
+                      className={`flex-1 h-7 rounded border flex items-center justify-center gap-1 ${
+                        (targetObj?.kind === 'text' ? targetObj.italic : activeBodyStyle.italic)
+                          ? 'border-[var(--luma-accent)] bg-[var(--luma-accent-soft)] text-[var(--luma-accent)] font-semibold'
+                          : 'border-[var(--luma-border)] bg-[var(--luma-bg)]'
+                      }`}
+                    >
+                      <Italic className="w-3.5 h-3.5" />
+                      <span>Cursiva</span>
+                    </button>
+                  </div>
+                  <div className="border-t border-[var(--luma-border)] my-1" />
+                  {contextMenu.target.kind === 'sheet' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void runSheetClipboard('copy')}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copiar texto</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void runSheetClipboard('cut')}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <Scissors className="w-3.5 h-3.5" />
+                        <span>Cortar texto</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void runSheetClipboard('paste')}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <ClipboardPaste className="w-3.5 h-3.5" />
+                        <span>Pegar</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingId(targetObj!.id);
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <Type className="w-3.5 h-3.5" />
+                        <span>Editar texto</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          copySelected();
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copiar</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          cutSelected();
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <Scissors className="w-3.5 h-3.5" />
+                        <span>Cortar</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          pasteFromSharedClipboard();
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <ClipboardPaste className="w-3.5 h-3.5" />
+                        <span>Pegar</span>
+                      </button>
+                      <div className="border-t border-[var(--luma-border)] my-1" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          bringToFront([targetObj!.id]);
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <ArrowUpToLine className="w-3.5 h-3.5" />
+                        <span>Traer al frente</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sendToBack([targetObj!.id]);
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <ArrowDownToLine className="w-3.5 h-3.5" />
+                        <span>Enviar atrás</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          deleteSelected();
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-red-500/15 text-red-500 flex items-center gap-2"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Eliminar</span>
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
+
+              {/* IMAGE CONTEXT */}
+              {targetObj?.kind === 'image' && (
+                <>
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--luma-ink-muted)]">
+                    Imagen
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      copySelected();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copiar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cutSelected();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    <span>Cortar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      duplicateSelected();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <FilePlus2 className="w-3.5 h-3.5" />
+                    <span>Duplicar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const id = targetObj.id;
+                      setContextMenu(null);
+                      triggerReplaceImage(id);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Reemplazar imagen...</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedIds([targetObj.id]);
+                      setDrawerTab('frame');
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <SquareDashedMousePointer className="w-3.5 h-3.5 text-[var(--luma-accent)]" />
+                    <span>Propiedades en Marco</span>
+                  </button>
+                  <div className="border-t border-[var(--luma-border)] my-1" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      bringToFront([targetObj.id]);
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <ArrowUpToLine className="w-3.5 h-3.5" />
+                    <span>Traer al frente</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sendToBack([targetObj.id]);
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <ArrowDownToLine className="w-3.5 h-3.5" />
+                    <span>Enviar atrás</span>
+                  </button>
+                  <div className="border-t border-[var(--luma-border)] my-1" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      deleteSelected();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-red-500/15 text-red-500 flex items-center gap-2"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Eliminar</span>
+                  </button>
+                </>
+              )}
+
+              {/* TABLE / SHAPE / STICKY / STICKER / MULTI CONTEXT */}
+              {((targetObj &&
+                targetObj.kind !== 'text' &&
+                targetObj.kind !== 'image') ||
+                contextMenu.target.kind === 'multi') && (
+                <>
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--luma-ink-muted)]">
+                    {contextMenu.target.kind === 'multi'
+                      ? `${selectedIds.length} elementos`
+                      : targetObj?.kind === 'table'
+                        ? 'Tabla'
+                        : targetObj?.kind === 'shape'
+                          ? 'Forma'
+                          : targetObj?.kind === 'sticky'
+                            ? 'Nota adhesiva'
+                            : 'Elemento'}
+                  </div>
+
+                  {targetObj?.kind === 'table' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          mutateSelectedTable('addRow');
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Insertar fila</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          mutateSelectedTable('addCol');
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Insertar columna</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          mutateSelectedTable('delRow');
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                        <span>Quitar última fila</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          mutateSelectedTable('delCol');
+                          setContextMenu(null);
+                        }}
+                        className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                        <span>Quitar última columna</span>
+                      </button>
+                      <div className="border-t border-[var(--luma-border)] my-1" />
+                    </>
+                  )}
+
+                  {targetObj?.kind === 'sticky' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingId(targetObj.id);
+                        setContextMenu(null);
+                      }}
+                      className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                    >
+                      <Type className="w-3.5 h-3.5" />
+                      <span>Editar nota</span>
+                    </button>
+                  )}
+
+                  {contextMenu.target.kind === 'multi' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const hasGrp = selectedObjects.some((o) => Boolean(o.groupId));
+                        if (hasGrp) ungroupSelected();
+                        else groupSelected();
+                        setContextMenu(null);
+                      }}
+                      className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                    >
+                      <Group className="w-3.5 h-3.5" />
+                      <span>
+                        {selectedObjects.some((o) => Boolean(o.groupId))
+                          ? 'Desagrupar'
+                          : 'Agrupar selección'}
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      copySelected();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copiar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cutSelected();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    <span>Cortar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      duplicateSelected();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <FilePlus2 className="w-3.5 h-3.5" />
+                    <span>Duplicar</span>
+                  </button>
+                  <div className="border-t border-[var(--luma-border)] my-1" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      bringToFront();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <ArrowUpToLine className="w-3.5 h-3.5" />
+                    <span>Traer al frente</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sendToBack();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <ArrowDownToLine className="w-3.5 h-3.5" />
+                    <span>Enviar atrás</span>
+                  </button>
+                  <div className="border-t border-[var(--luma-border)] my-1" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      deleteSelected();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-red-500/15 text-red-500 flex items-center gap-2"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Eliminar</span>
+                  </button>
+                </>
+              )}
+
+              {/* EMPTY BACKGROUND CONTEXT */}
+              {contextMenu.target.kind === 'background' && (
+                <>
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--luma-ink-muted)]">
+                    Hoja actual
+                  </div>
+                  <button
+                    type="button"
+                    disabled={readSharedClipboard().length === 0}
+                    onClick={() => {
+                      pasteFromSharedClipboard();
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] disabled:opacity-40 flex items-center gap-2"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5" />
+                    <span>Pegar aquí</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const pt = contextMenu.target;
+                      addTextBox({ x: Math.round(pt.pageX), y: Math.round(pt.pageY) });
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <Type className="w-3.5 h-3.5" />
+                    <span>Nuevo cuadro de texto aquí</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContextMenu(null);
+                      imageInputRef.current?.click();
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5" />
+                    <span>Insertar imagen...</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedIds(
+                        activePage.objects
+                          .filter(
+                            (o) =>
+                              o.visible !== false &&
+                              !o.locked &&
+                              !(o.kind === 'stroke' && o.tool === 'eraser')
+                          )
+                          .map((o) => o.id)
+                      );
+                      setContextMenu(null);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg hover:bg-[var(--luma-surface-alt)] flex items-center gap-2"
+                  >
+                    <SquareDashedMousePointer className="w-3.5 h-3.5" />
+                    <span>Seleccionar todo</span>
+                  </button>
+                </>
+              )}
+            </div>,
+            document.body
+          );
+        })()}
     </div>
   );
 };

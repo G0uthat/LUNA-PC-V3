@@ -7,10 +7,11 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FileText,
   Group,
   Image as ImageIcon,
   Lock,
-  PenTool,
+  Paintbrush,
   Shapes,
   StickyNote,
   Table2,
@@ -22,6 +23,17 @@ import {
 import { CanvasObject, LayerBlendMode } from '../types';
 import { getLayerDisplayName, getObjectKindLabel } from './pageGeometry';
 
+export interface SheetBodyLayerInfo {
+  text: string;
+  name?: string;
+  visible: boolean;
+  locked: boolean;
+  opacity: number;
+  inFront: boolean;
+  selected: boolean;
+  fontColor?: string;
+}
+
 interface LayersPanelProps {
   objects: CanvasObject[];
   selectedIds: string[];
@@ -32,6 +44,20 @@ interface LayersPanelProps {
   onDeleteSelected: () => void;
   onGroupSelected: () => void;
   onUngroupSelected: () => void;
+  sheetBodyLayer?: SheetBodyLayerInfo;
+  onSelectSheetBody?: () => void;
+  onUpdateSheetBody?: (
+    patch: {
+      name?: string;
+      visible?: boolean;
+      locked?: boolean;
+      opacity?: number;
+      inFront?: boolean;
+    },
+    recordUndo?: boolean
+  ) => void;
+  onDuplicateSheetBody?: () => void;
+  onClearSheetBody?: () => void;
 }
 
 const BLEND_MODES: Array<{ id: LayerBlendMode; label: string }> = [
@@ -53,24 +79,38 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   onDeleteSelected,
   onGroupSelected,
   onUngroupSelected,
+  sheetBodyLayer,
+  onSelectSheetBody,
+  onUpdateSheetBody,
+  onDuplicateSheetBody,
+  onClearSheetBody,
 }) => {
   const [editingLayerId, setEditingLayerId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
 
-  // Display top-most layer first (standard Canva / Photoshop / Procreate order)
-  const reversed = [...objects].reverse();
+  // Display top-most layer first (standard Canva / Photoshop / Procreate order), excluding internal pixel-eraser masks
+  const reversed = objects
+    .filter((o) => !(o.kind === 'stroke' && o.tool === 'eraser'))
+    .reverse();
   const primarySelected =
     selectedIds.length === 1
       ? objects.find((o) => o.id === selectedIds[0]) ?? null
       : null;
+  const isSheetBodyActive = Boolean(sheetBodyLayer?.selected && selectedIds.length === 0);
+  const hasAnySelection = selectedIds.length > 0 || isSheetBodyActive;
 
   const hasGroupInSelection = selectedIds.some((id) =>
     Boolean(objects.find((o) => o.id === id)?.groupId)
   );
 
   const moveSelectedOrder = (action: 'front' | 'back' | 'up' | 'down') => {
+    if (isSheetBodyActive && onUpdateSheetBody) {
+      const toFront = action === 'front' || action === 'up';
+      onUpdateSheetBody({ inFront: toFront }, true);
+      return;
+    }
     if (selectedIds.length === 0) return;
     const selSet = new Set(selectedIds);
     const next = [...objects];
@@ -131,7 +171,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     if (obj.kind === 'stroke') {
       return (
         <div className="w-8 h-8 rounded border border-[var(--luma-border)] bg-white flex items-center justify-center shrink-0">
-          <PenTool className="w-3.5 h-3.5" style={{ color: obj.color }} />
+          <Paintbrush className="w-3.5 h-3.5" style={{ color: obj.color }} />
         </div>
       );
     }
@@ -188,7 +228,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
       <div className="space-y-1.5 pb-2 border-b border-[var(--luma-border)]">
         <div className="flex items-center justify-between">
           <span className="font-semibold text-[var(--luma-ink)]">
-            Capas ({objects.length})
+            Capas ({reversed.length + (sheetBodyLayer ? 1 : 0)})
           </span>
           <span className="text-[10px] text-[var(--luma-ink-muted)]">
             Arrastra para reordenar
@@ -199,7 +239,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         <div className="grid grid-cols-4 gap-1">
           <button
             type="button"
-            disabled={selectedIds.length === 0}
+            disabled={!hasAnySelection}
             onClick={() => moveSelectedOrder('front')}
             title="Traer al frente"
             aria-label="Traer al frente"
@@ -209,7 +249,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           </button>
           <button
             type="button"
-            disabled={selectedIds.length === 0}
+            disabled={!hasAnySelection}
             onClick={() => moveSelectedOrder('up')}
             title="Subir capa"
             aria-label="Subir capa"
@@ -219,7 +259,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           </button>
           <button
             type="button"
-            disabled={selectedIds.length === 0}
+            disabled={!hasAnySelection}
             onClick={() => moveSelectedOrder('down')}
             title="Bajar capa"
             aria-label="Bajar capa"
@@ -229,7 +269,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           </button>
           <button
             type="button"
-            disabled={selectedIds.length === 0}
+            disabled={!hasAnySelection}
             onClick={() => moveSelectedOrder('back')}
             title="Enviar al fondo"
             aria-label="Enviar al fondo"
@@ -243,8 +283,16 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         <div className="grid grid-cols-3 gap-1">
           <button
             type="button"
-            disabled={selectedIds.length === 0}
-            onClick={onDuplicateSelected}
+            disabled={
+              selectedIds.length === 0 && !(isSheetBodyActive && Boolean(sheetBodyLayer?.text.trim()))
+            }
+            onClick={() => {
+              if (isSheetBodyActive) {
+                onDuplicateSheetBody?.();
+              } else {
+                onDuplicateSelected();
+              }
+            }}
             title="Duplicar selección"
             className="h-7 rounded-md border border-[var(--luma-border)] bg-[var(--luma-bg)] hover:bg-[var(--luma-surface-alt)] disabled:opacity-40 flex items-center justify-center gap-1 text-[11px]"
           >
@@ -272,9 +320,17 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           </button>
           <button
             type="button"
-            disabled={selectedIds.length === 0}
-            onClick={onDeleteSelected}
-            title="Eliminar capa seleccionada"
+            disabled={
+              selectedIds.length === 0 && !(isSheetBodyActive && Boolean(sheetBodyLayer?.text.trim()))
+            }
+            onClick={() => {
+              if (isSheetBodyActive) {
+                onClearSheetBody?.();
+              } else {
+                onDeleteSelected();
+              }
+            }}
+            title={isSheetBodyActive ? 'Limpiar texto de la hoja' : 'Eliminar capa seleccionada'}
             className="h-7 rounded-md border border-[var(--luma-border)] bg-[var(--luma-bg)] hover:bg-red-500/15 hover:text-red-500 disabled:opacity-40 flex items-center justify-center gap-1 text-[11px]"
           >
             <Trash2 className="w-3 h-3" />
@@ -284,7 +340,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
       </div>
 
       {/* Selected Layer Opacity & Blend Mode */}
-      {primarySelected && (
+      {primarySelected ? (
         <div className="p-2.5 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-bg)] space-y-2">
           <div>
             <div className="flex items-center justify-between text-[11px] mb-1">
@@ -326,11 +382,57 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             </select>
           </div>
         </div>
-      )}
+      ) : isSheetBodyActive && sheetBodyLayer && onUpdateSheetBody ? (
+        <div className="p-2.5 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-bg)] space-y-2">
+          <div>
+            <div className="flex items-center justify-between text-[11px] mb-1">
+              <span className="font-medium">Opacidad de texto de hoja</span>
+              <span className="font-mono tabular-nums text-[var(--luma-ink-muted)]">
+                {Math.round(sheetBodyLayer.opacity * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={5}
+              max={100}
+              value={Math.round(sheetBodyLayer.opacity * 100)}
+              onChange={(e) =>
+                onUpdateSheetBody({ opacity: Number(e.target.value) / 100 }, false)
+              }
+              className="w-full accent-[var(--luma-accent)]"
+            />
+          </div>
+        </div>
+      ) : null}
 
       {/* Numbered Layer List */}
       <div className="flex-1 overflow-y-auto space-y-1 pr-0.5">
-        {reversed.length === 0 ? (
+        {sheetBodyLayer?.inFront && (
+          <SheetBodyLayerRow
+            sheetBodyLayer={sheetBodyLayer}
+            isEditingName={editingLayerId === '__sheet_body__'}
+            draftName={draftName}
+            setDraftName={setDraftName}
+            onStartRename={(initial) => {
+              setEditingLayerId('__sheet_body__');
+              setDraftName(initial);
+            }}
+            onCommitRename={(nextName) => {
+              onUpdateSheetBody?.({ name: nextName }, true);
+              setEditingLayerId(null);
+            }}
+            onCancelRename={() => setEditingLayerId(null)}
+            onSelect={() => onSelectSheetBody?.()}
+            onToggleVisible={() =>
+              onUpdateSheetBody?.({ visible: !sheetBodyLayer.visible }, true)
+            }
+            onToggleLock={() =>
+              onUpdateSheetBody?.({ locked: !sheetBodyLayer.locked }, true)
+            }
+          />
+        )}
+
+        {reversed.length === 0 && !sheetBodyLayer ? (
           <div className="py-8 px-3 text-center text-[11px] text-[var(--luma-ink-muted)] border border-dashed border-[var(--luma-border)] rounded-xl">
             <ImageIcon className="w-5 h-5 mx-auto mb-1.5 opacity-50" />
             Añade texto, formas, imágenes o trazos para ver cada capa numerada aquí.
@@ -449,6 +551,149 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             );
           })
         )}
+
+        {sheetBodyLayer && !sheetBodyLayer.inFront && (
+          <SheetBodyLayerRow
+            sheetBodyLayer={sheetBodyLayer}
+            isEditingName={editingLayerId === '__sheet_body__'}
+            draftName={draftName}
+            setDraftName={setDraftName}
+            onStartRename={(initial) => {
+              setEditingLayerId('__sheet_body__');
+              setDraftName(initial);
+            }}
+            onCommitRename={(nextName) => {
+              onUpdateSheetBody?.({ name: nextName }, true);
+              setEditingLayerId(null);
+            }}
+            onCancelRename={() => setEditingLayerId(null)}
+            onSelect={() => onSelectSheetBody?.()}
+            onToggleVisible={() =>
+              onUpdateSheetBody?.({ visible: !sheetBodyLayer.visible }, true)
+            }
+            onToggleLock={() =>
+              onUpdateSheetBody?.({ locked: !sheetBodyLayer.locked }, true)
+            }
+          />
+        )}
+      </div>
+    </div>
+  );
+};
+
+interface SheetBodyLayerRowProps {
+  sheetBodyLayer: SheetBodyLayerInfo;
+  isEditingName: boolean;
+  draftName: string;
+  setDraftName: (val: string) => void;
+  onStartRename: (initialName: string) => void;
+  onCommitRename: (nextName: string | undefined) => void;
+  onCancelRename: () => void;
+  onSelect: () => void;
+  onToggleVisible: () => void;
+  onToggleLock: () => void;
+}
+
+const SheetBodyLayerRow: React.FC<SheetBodyLayerRowProps> = ({
+  sheetBodyLayer,
+  isEditingName,
+  draftName,
+  setDraftName,
+  onStartRename,
+  onCommitRename,
+  onCancelRename,
+  onSelect,
+  onToggleVisible,
+  onToggleLock,
+}) => {
+  const firstLine = sheetBodyLayer.text
+    .split('\n')
+    .map((l) => l.trim())
+    .find(Boolean);
+  const preview = firstLine
+    ? firstLine.length > 28
+      ? `${firstLine.slice(0, 28)}…`
+      : firstLine
+    : '';
+  const displayName = sheetBodyLayer.name?.trim() || preview || 'Texto de la hoja';
+  const charCount = sheetBodyLayer.text.trim().length;
+
+  return (
+    <div
+      onClick={onSelect}
+      onDoubleClick={() => onStartRename(displayName)}
+      className={`flex items-center gap-2 p-1.5 rounded-lg border cursor-pointer transition-colors ${
+        sheetBodyLayer.selected
+          ? 'border-[var(--luma-accent)] bg-[var(--luma-accent-soft)]'
+          : 'border-[var(--luma-border)] bg-[var(--luma-bg)] hover:bg-[var(--luma-surface-alt)]'
+      } ${!sheetBodyLayer.visible ? 'opacity-55' : ''}`}
+    >
+      <div
+        className="w-8 h-8 rounded border border-[var(--luma-border)] bg-white flex items-center justify-center shrink-0"
+        style={{ color: sheetBodyLayer.fontColor || '#1A2233' }}
+      >
+        <FileText className="w-3.5 h-3.5" />
+      </div>
+
+      <div className="min-w-0 flex-1">
+        {isEditingName ? (
+          <input
+            value={draftName}
+            onChange={(e) => setDraftName(e.target.value)}
+            onBlur={() => onCommitRename(draftName.trim() || undefined)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                onCommitRename(draftName.trim() || undefined);
+              } else if (e.key === 'Escape') {
+                onCancelRename();
+              }
+            }}
+            autoFocus
+            onClick={(e) => e.stopPropagation()}
+            className="w-full h-6 px-1.5 rounded border border-[var(--luma-accent)] bg-[var(--luma-surface)] text-[11px] outline-none"
+          />
+        ) : (
+          <>
+            <div className="text-[11px] font-semibold truncate text-[var(--luma-ink)]">
+              {displayName}
+            </div>
+            <div className="text-[10px] text-[var(--luma-ink-muted)] truncate">
+              Texto de hoja · {charCount > 0 ? `${charCount} car.` : 'Vacía'}
+              {sheetBodyLayer.inFront ? ' · Frente' : ' · Fondo'}
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className="flex items-center gap-0.5 shrink-0">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleVisible();
+          }}
+          title={sheetBodyLayer.visible ? 'Ocultar texto de la hoja' : 'Mostrar texto de la hoja'}
+          aria-label={sheetBodyLayer.visible ? 'Ocultar texto de la hoja' : 'Mostrar texto de la hoja'}
+          className="w-6 h-6 rounded flex items-center justify-center text-[var(--luma-ink-muted)] hover:text-[var(--luma-ink)] hover:bg-[var(--luma-surface)]"
+        >
+          {sheetBodyLayer.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleLock();
+          }}
+          title={sheetBodyLayer.locked ? 'Desbloquear texto de la hoja' : 'Bloquear texto de la hoja'}
+          aria-label={sheetBodyLayer.locked ? 'Desbloquear texto de la hoja' : 'Bloquear texto de la hoja'}
+          className={`w-6 h-6 rounded flex items-center justify-center hover:bg-[var(--luma-surface)] ${
+            sheetBodyLayer.locked
+              ? 'text-[var(--luma-accent)]'
+              : 'text-[var(--luma-ink-muted)] hover:text-[var(--luma-ink)]'
+          }`}
+        >
+          {sheetBodyLayer.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+        </button>
       </div>
     </div>
   );

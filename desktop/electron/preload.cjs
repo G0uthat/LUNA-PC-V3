@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('lumaDesktop', {
   saveExport: (payload) => ipcRenderer.invoke('luma:save-export', payload),
   openExternal: (url) => ipcRenderer.invoke('luma:open-external', url),
   getOAuthClientId: () => ipcRenderer.invoke('luma:get-oauth-client-id'),
+  getOAuthWorkerUrl: () => ipcRenderer.invoke('luma:get-oauth-worker-url'),
+  setOAuthWorkerUrl: (url) => ipcRenderer.invoke('luma:set-oauth-worker-url', url),
   oauthGoogle: (payload) => ipcRenderer.invoke('luma:oauth-google', payload),
   silentRefreshGoogle: () => ipcRenderer.invoke('luma:oauth-google-silent'),
   touchOAuthSession: () => ipcRenderer.invoke('luma:oauth-touch-session'),

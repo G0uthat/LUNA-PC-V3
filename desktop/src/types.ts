@@ -35,14 +35,22 @@ export type BlockType =
   | 'ordered_list'
   | 'table'
   | 'image'
-  | 'hr';
+  | 'hr'
+  | 'page_break';
 
 export interface TextRun {
   text: string;
   bold?: boolean;
   italic?: boolean;
   underline?: boolean;
+  strikethrough?: boolean;
   code?: boolean;
+  color?: string;
+  highlightColor?: string;
+  fontSizePt?: number;
+  fontFamily?: string;
+  superscript?: boolean;
+  subscript?: boolean;
 }
 
 export interface ParsedTableCell {
@@ -65,6 +73,18 @@ export interface ParsedBlock {
   imageDataUrl?: string;
   imageAlt?: string;
   align?: 'left' | 'center' | 'right' | 'justify';
+  lineSpacing?: number;
+  spaceAfterPt?: number;
+  indentPx?: number;
+}
+
+export interface DocumentPageSetup {
+  pageSize: 'A4' | 'LETTER' | 'LEGAL';
+  orientation: 'portrait' | 'landscape';
+  marginPreset: 'normal' | 'narrow' | 'moderate' | 'wide';
+  headerText?: string;
+  footerText?: string;
+  showPageNumbers?: boolean;
 }
 
 export interface ParsedChapter {
@@ -184,6 +204,7 @@ export interface LumaDocument {
   manhwaPanels?: ManhwaPanel[];
   pdfDataUrl?: string;
   pdfPageCount?: number;
+  pageSetup?: DocumentPageSetup;
   annotationsByUnit?: Record<number, InkStroke[]>;
   stickyNotesByUnit?: Record<number, ReaderStickyNote[]>;
   /** True when synced via luma-profile.json reference and binary/content is downloaded on demand */
@@ -361,6 +382,9 @@ export interface ImageCanvasObject extends BaseCanvasObject {
   flipX?: boolean;
   flipY?: boolean;
   borderRadius?: number;
+  borderColor?: string;
+  borderWidth?: number;
+  borderStyle?: LineStyleType;
 }
 
 export interface StickyCanvasObject extends BaseCanvasObject {
@@ -454,6 +478,12 @@ export interface NotebookPage {
   bodyText?: string;
   /** Formatting style for direct Word-like page body text */
   bodyStyle?: NotebookBodyStyle;
+  /** Layer metadata for the sheet's own flowing body text */
+  bodyLayerName?: string;
+  bodyVisible?: boolean;
+  bodyLocked?: boolean;
+  bodyOpacity?: number;
+  bodyLayerFront?: boolean;
   /** Optional raster paint/pixel-eraser overlay (PNG data URL) */
   rasterDataUrl?: string;
 }
@@ -497,6 +527,7 @@ export interface WorkspaceTab {
 }
 
 export type ReaderMenuStyle = 'bookmark' | 'island' | 'classic';
+export type EditorToolbarLayout = 'sidebar' | 'topbar';
 export type ImmersiveFadeSpeed = 'very_fast' | 'fast' | 'smooth';
 export type TargetFpsOption = 'max' | 60 | 90 | 120 | 144 | 240;
 
@@ -523,6 +554,7 @@ export interface WorkspacePreferences {
   sidebarWidth: number;
   sidebarCollapsed: boolean;
   showInspector: boolean;
+  editorToolbarLayout?: EditorToolbarLayout;
   // Mobile Luma parity settings
   targetFps: TargetFpsOption;
   showFpsCounter: boolean;
@@ -614,6 +646,8 @@ export interface LumaDesktopBridge {
   }) => Promise<{ saved: boolean; filePath?: string }>;
   openExternal: (url: string) => Promise<boolean>;
   getOAuthClientId?: () => Promise<string>;
+  getOAuthWorkerUrl?: () => Promise<string>;
+  setOAuthWorkerUrl?: (url: string) => Promise<{ ok: boolean; workerUrl: string }>;
   oauthGoogle?: (payload: {
     clientId: string;
     scope: string;

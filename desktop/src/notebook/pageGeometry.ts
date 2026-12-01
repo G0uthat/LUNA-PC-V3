@@ -47,7 +47,7 @@ export function createDefaultPageSetup(): NotebookPageSetup {
     marginsMm: { top: 25.4, bottom: 25.4, left: 25.4, right: 25.4 },
     rulerUnit: 'cm',
     showRulers: true,
-    showMarginGuides: true,
+    showMarginGuides: false,
     showGrid: false,
     snapEnabled: true,
     columns: 1,

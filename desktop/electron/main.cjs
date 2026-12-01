@@ -21,6 +21,7 @@ const isDev = !app.isPackaged;
 const WORKSPACE_FILE = () => path.join(app.getPath('userData'), 'luma-workspace-v1.json');
 const BOUNDS_FILE = () => path.join(app.getPath('userData'), 'luma-window-bounds.json');
 const OAUTH_SESSION_FILE = () => path.join(app.getPath('userData'), 'luma-oauth-session.enc');
+const OAUTH_CONFIG_FILE = () => path.join(app.getPath('userData'), 'luma-oauth-config.json');
 
 // Días máximos de inactividad antes de exigir nuevo inicio de sesión (sesión deslizante).
 const SESSION_MAX_DAYS = 30;
@@ -37,6 +38,10 @@ const GOOGLE_DESKTOP_CLIENT_ID = (
   process.env.VITE_GOOGLE_CLIENT_ID ||
   DEFAULT_GOOGLE_DESKTOP_CLIENT_ID
 ).trim();
+
+// URL base del Cloudflare Worker que guarda GOOGLE_CLIENT_SECRET de forma segura.
+// Puedes configurarla aquí o guardarla en runtime desde Ajustes -> Fuentes (Drive).
+const WORKER_URL = 'https://luma-oauth-worker.TU-SUBDOMINIO.workers.dev';
 
 let mainWindow = null;
 let inMemoryGoogleSession = null;
@@ -85,8 +90,32 @@ function saveWindowBounds(win) {
   }
 }
 
+function clearTaskbarAttention(win) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.flashFrame(false);
+  } catch {
+    // ignore
+  }
+  if (process.platform === 'win32' && typeof win.setOverlayIcon === 'function') {
+    try {
+      win.setOverlayIcon(null, '');
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    if (typeof app.setBadgeCount === 'function') {
+      app.setBadgeCount(0);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 function createWindow() {
   const saved = loadWindowBounds();
+  const appIconPath = path.join(__dirname, '..', 'build-resources', 'icon.png');
 
   mainWindow = new BrowserWindow({
     width: saved.width,
@@ -96,6 +125,7 @@ function createWindow() {
     minWidth: 520,
     minHeight: 540,
     title: 'Luma',
+    icon: fs.existsSync(appIconPath) ? appIconPath : undefined,
     backgroundColor: '#FBF6EC',
     frame: false,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
@@ -108,10 +138,16 @@ function createWindow() {
     },
   });
 
+  clearTaskbarAttention(mainWindow);
+
   if (saved.maximized) {
     mainWindow.maximize();
   }
 
+  mainWindow.once('ready-to-show', () => clearTaskbarAttention(mainWindow));
+  mainWindow.on('show', () => clearTaskbarAttention(mainWindow));
+  mainWindow.on('focus', () => clearTaskbarAttention(mainWindow));
+  mainWindow.on('blur', () => clearTaskbarAttention(mainWindow));
   mainWindow.on('maximize', () => {
     mainWindow?.webContents.send('luma:window-state', { maximized: true });
   });
@@ -323,7 +359,15 @@ async function listenPickerLoopbackServer(handler, ports = [53682, 53683, 53684]
 function focusMainWindow() {
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    clearTaskbarAttention(mainWindow);
+    if (process.platform === 'win32') {
+      mainWindow.showInactive();
+      mainWindow.moveTop?.();
+    }
     mainWindow.focus();
+    clearTaskbarAttention(mainWindow);
+    setTimeout(() => clearTaskbarAttention(mainWindow), 60);
   }
 }
 
@@ -499,40 +543,167 @@ function createPkcePair() {
   return { verifier, challenge };
 }
 
+const DEFAULT_DRIVE_OAUTH_SCOPES = [
+  'openid',
+  'email',
+  'profile',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.appdata',
+].join(' ');
+
+function readSavedWorkerUrl() {
+  try {
+    const file = OAUTH_CONFIG_FILE();
+    if (!fs.existsSync(file)) return '';
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return typeof parsed?.workerUrl === 'string' ? parsed.workerUrl.trim().replace(/\/+$/, '') : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeSavedWorkerUrl(rawUrl) {
+  const clean = typeof rawUrl === 'string' ? rawUrl.trim().replace(/\/+$/, '') : '';
+  fs.mkdirSync(app.getPath('userData'), { recursive: true });
+  if (!clean) {
+    if (fs.existsSync(OAUTH_CONFIG_FILE())) {
+      fs.unlinkSync(OAUTH_CONFIG_FILE());
+    }
+    return '';
+  }
+  if (clean.includes('TU-SUBDOMINIO') || clean.includes('<')) {
+    throw new Error('Ingresa la URL real publicada de tu Cloudflare Worker.');
+  }
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error('La URL del Cloudflare Worker no es válida.');
+  }
+  const isLocalHttp =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new Error('La URL del Cloudflare Worker debe usar HTTPS.');
+  }
+  const normalized = parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  fs.writeFileSync(OAUTH_CONFIG_FILE(), JSON.stringify({ workerUrl: normalized }), 'utf8');
+  return normalized;
+}
+
+function isPlaceholderWorkerUrl(url) {
+  return !url || url.includes('TU-SUBDOMINIO') || url.includes('<');
+}
+
+function getEffectiveWorkerUrlOptional() {
+  const candidates = [
+    (process.env.LUMA_OAUTH_WORKER_URL || '').trim().replace(/\/+$/, ''),
+    readSavedWorkerUrl(),
+    (WORKER_URL || '').trim().replace(/\/+$/, ''),
+  ];
+  for (const cand of candidates) {
+    if (!isPlaceholderWorkerUrl(cand)) return cand;
+  }
+  return '';
+}
+
+function getConfiguredWorkerUrl() {
+  const raw = getEffectiveWorkerUrlOptional();
+  if (!raw) {
+    throw new Error(
+      'oauth_worker_not_configured: Configura tu Cloudflare Worker (Ajustes → Fuentes → Servidor OAuth) o actualiza WORKER_URL para completar el inicio de sesión sin exponer client_secret.'
+    );
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(
+      'oauth_worker_not_configured: La URL del Cloudflare Worker no es válida.'
+    );
+  }
+  const isLocalHttp =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new Error(
+      'oauth_worker_not_configured: La URL del Cloudflare Worker debe usar HTTPS (por ejemplo, https://luma-oauth-worker.tu-usuario.workers.dev).'
+    );
+  }
+  return raw;
+}
+
+function mapOAuthTokenEndpointError(codeStr, descStr) {
+  const code = String(codeStr || '').toLowerCase().trim();
+  const desc = String(descStr || '').toLowerCase();
+  if (code === 'server_misconfigured') {
+    return 'El Cloudflare Worker no tiene configurados los secretos GOOGLE_CLIENT_ID o GOOGLE_CLIENT_SECRET.';
+  }
+  if (code === 'redirect_uri_mismatch') {
+    return 'El redirect_uri no coincide con Google OAuth. Intenta iniciar sesión de nuevo.';
+  }
+  if (code === 'invalid_client') {
+    return 'El GOOGLE_CLIENT_ID o GOOGLE_CLIENT_SECRET guardado en el Cloudflare Worker no es válido.';
+  }
+  if (code === 'invalid_grant') {
+    return 'La autorización de Google expiró o fue revocada. Vuelve a iniciar sesión.';
+  }
+  if (code === 'invalid_request') {
+    if (desc.includes('client_secret')) {
+      return 'Falta GOOGLE_CLIENT_SECRET en el Cloudflare Worker. Configúralo con npx wrangler secret put GOOGLE_CLIENT_SECRET.';
+    }
+    return descStr || 'Solicitud OAuth inválida al validar el inicio de sesión con Google.';
+  }
+  if (code === 'upstream_network_error' || code === 'network_error') {
+    return 'No se pudo conectar con Google desde el servidor de autenticación. Revisa tu red e inténtalo de nuevo.';
+  }
+  return descStr || 'No se pudo completar el intercambio de credenciales con Google.';
+}
+
 async function exchangeGoogleAuthorizationCode({
   code,
   clientId,
   redirectUri,
   codeVerifier,
 }) {
-  const params = new URLSearchParams({
-    code,
-    client_id: clientId,
-    redirect_uri: redirectUri,
-    grant_type: 'authorization_code',
-    code_verifier: codeVerifier,
-  });
+  const workerBaseUrl = getConfiguredWorkerUrl();
 
   let tokenRes;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    tokenRes = await fetch(`${workerBaseUrl}/token`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: params.toString(),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code,
+        code_verifier: codeVerifier,
+        redirect_uri: redirectUri,
+      }),
+      signal: controller.signal,
     });
   } catch (err) {
-    if (isNetworkFailureError(err)) {
-      throw new Error('network_error: Sin conexión a internet. Revisa tu red e inténtalo de nuevo.');
+    if (isNetworkFailureError(err) || err?.name === 'AbortError') {
+      throw new Error(
+        'network_error: Sin conexión con el servicio de inicio de sesión. Revisa tu red e inténtalo de nuevo.'
+      );
     }
-    throw new Error('No se pudo conectar con Google para validar el inicio de sesión.');
+    throw new Error(
+      'oauth_worker_error: No se pudo conectar con el Cloudflare Worker para completar el inicio de sesión.'
+    );
+  } finally {
+    clearTimeout(timer);
   }
 
   const data = await tokenRes.json().catch(() => ({}));
   if (!tokenRes.ok || !data.access_token) {
-    const codeStr = data.error || `http_${tokenRes.status}`;
-    const descStr =
-      data.error_description || 'No se pudo intercambiar el código de autorización con Google.';
-    throw new Error(`${codeStr}: ${descStr}`);
+    const codeStr = typeof data.error === 'string' ? data.error : `http_${tokenRes.status}`;
+    const friendlyMessage = mapOAuthTokenEndpointError(codeStr, data.error_description);
+    console.warn('[Luma Auth] Fallo al intercambiar código en Worker:', {
+      status: tokenRes.status,
+      error: codeStr,
+    });
+    throw new Error(`oauth_worker_error: ${friendlyMessage}`);
   }
 
   const accessToken = String(data.access_token);
@@ -580,6 +751,15 @@ function renderOAuthCallbackPage({ title, message, success }) {
 ipcMain.handle('luma:get-oauth-client-id', () => {
   const loaded = loadEncryptedRefreshSession();
   return GOOGLE_DESKTOP_CLIENT_ID || loaded.session?.clientId || '';
+});
+
+ipcMain.handle('luma:get-oauth-worker-url', () => {
+  return getEffectiveWorkerUrlOptional();
+});
+
+ipcMain.handle('luma:set-oauth-worker-url', (_event, rawUrl) => {
+  const saved = writeSavedWorkerUrl(rawUrl);
+  return { ok: true, workerUrl: saved };
 });
 
 ipcMain.handle('luma:oauth-touch-session', () => {
@@ -635,21 +815,34 @@ ipcMain.handle('luma:oauth-google-silent', async () => {
     };
   }
 
-  const params = new URLSearchParams({
-    client_id: clientId,
-    refresh_token: refreshToken,
-    grant_type: 'refresh_token',
-  });
+  let workerBaseUrl;
+  try {
+    workerBaseUrl = getConfiguredWorkerUrl();
+  } catch (cfgErr) {
+    const msg = cfgErr instanceof Error ? cfgErr.message : String(cfgErr || '');
+    return {
+      ok: false,
+      errorCode: 'refresh_failed',
+      hasSavedSession: true,
+      profile: savedSession.profile,
+      message: msg.replace(/^[a-z_]+:\s*/i, ''),
+    };
+  }
 
   let res;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    res = await fetch('https://oauth2.googleapis.com/token', {
+    res = await fetch(`${workerBaseUrl}/refresh`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: params.toString(),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        refresh_token: refreshToken,
+      }),
+      signal: controller.signal,
     });
   } catch (err) {
-    if (isNetworkFailureError(err)) {
+    if (isNetworkFailureError(err) || err?.name === 'AbortError') {
       console.info('[Luma Auth] Error de red al renovar token; sesión conservada en modo offline.');
       return {
         ok: false,
@@ -664,8 +857,10 @@ ipcMain.handle('luma:oauth-google-silent', async () => {
       errorCode: 'refresh_failed',
       hasSavedSession: true,
       profile: savedSession.profile,
-      message: 'No se pudo conectar con Google para renovar la sesión.',
+      message: 'No se pudo conectar con el servicio de renovación de sesión.',
     };
+  } finally {
+    clearTimeout(timer);
   }
 
   const data = await res.json().catch(() => ({}));
@@ -685,7 +880,7 @@ ipcMain.handle('luma:oauth-google-silent', async () => {
         message: SESSION_EXPIRED_MESSAGE,
       };
     }
-    console.warn('[Luma Auth] Fallo transitorio al renovar access token:', {
+    console.warn('[Luma Auth] Fallo transitorio al renovar access token via Worker:', {
       status: res.status,
       error: data.error,
     });
@@ -694,7 +889,7 @@ ipcMain.handle('luma:oauth-google-silent', async () => {
       errorCode: 'refresh_failed',
       hasSavedSession: true,
       profile: savedSession.profile,
-      message: data.error_description || 'No se pudo renovar el token de acceso de Google.',
+      message: mapOAuthTokenEndpointError(data.error, data.error_description),
     };
   }
 
@@ -746,23 +941,29 @@ ipcMain.handle('luma:oauth-google-signout', async () => {
   }
 });
 
-// OAuth 2.0 oficial para aplicaciones de escritorio: navegador del sistema + PKCE S256 + 127.0.0.1 puerto aleatorio
+// OAuth 2.0 oficial para aplicaciones de escritorio: navegador del sistema + PKCE S256 + 127.0.0.1 puerto aleatorio + Worker backend
 ipcMain.handle('luma:oauth-google', async (_event, payload) => {
   const clientId =
     (typeof payload?.clientId === 'string' ? payload.clientId.trim() : '') ||
     GOOGLE_DESKTOP_CLIENT_ID;
-  const scope = typeof payload?.scope === 'string' ? payload.scope.trim() : '';
+  const scope =
+    (typeof payload?.scope === 'string' ? payload.scope.trim() : '') ||
+    DEFAULT_DRIVE_OAUTH_SCOPES;
   if (!clientId || !scope) {
     throw new Error(
       'Falta configurar el Client ID público de Google (tipo Aplicación de escritorio).'
     );
   }
 
+  // Verificar antes de abrir el navegador que WORKER_URL ya fue configurada
+  getConfiguredWorkerUrl();
+
   const state = crypto.randomBytes(16).toString('hex');
   const pkce = createPkcePair();
   let settled = false;
   let serverRef = null;
   let timeoutId = null;
+  let activeRedirectUri = '';
 
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -857,10 +1058,11 @@ ipcMain.handle('luma:oauth-google', async (_event, payload) => {
       try {
         const addr = server.address();
         const boundPort = typeof addr === 'object' && addr ? addr.port : 0;
+        const tokenRedirectUri = activeRedirectUri || `http://127.0.0.1:${boundPort}`;
         const tokens = await exchangeGoogleAuthorizationCode({
           code: reqCode,
           clientId,
-          redirectUri: `http://127.0.0.1:${boundPort}`,
+          redirectUri: tokenRedirectUri,
           codeVerifier: pkce.verifier,
         });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
@@ -873,11 +1075,12 @@ ipcMain.handle('luma:oauth-google', async (_event, payload) => {
         );
         succeed(tokens);
       } catch (err) {
+        const detail = err instanceof Error ? err.message.replace(/^[a-z_]+:\s*/i, '') : '';
         res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
         res.end(
           renderOAuthCallbackPage({
             title: 'No se pudo completar el acceso con Google',
-            message: 'Vuelve a Luma para ver el detalle e intentarlo de nuevo.',
+            message: detail || 'Vuelve a Luma para ver el detalle e intentarlo de nuevo.',
             success: false,
           })
         );
@@ -909,10 +1112,10 @@ ipcMain.handle('luma:oauth-google', async (_event, payload) => {
           );
         }, 3 * 60 * 1000);
 
-        const redirectUri = `http://127.0.0.1:${port}`;
+        activeRedirectUri = `http://127.0.0.1:${port}`;
         const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
         authUrl.searchParams.set('client_id', clientId);
-        authUrl.searchParams.set('redirect_uri', redirectUri);
+        authUrl.searchParams.set('redirect_uri', activeRedirectUri);
         authUrl.searchParams.set('response_type', 'code');
         authUrl.searchParams.set('scope', scope);
         authUrl.searchParams.set('state', state);

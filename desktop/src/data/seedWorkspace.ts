@@ -1,4 +1,4 @@
-import {
+import type {
   CanvasObject,
   LumaDocument,
   LumaNotebook,
@@ -6,7 +6,7 @@ import {
   NotebookPageSize,
   NotebookPaperPattern,
   SagaPlaylist,
-} from '../types';
+} from '../types.ts';
 
 export function createNotebookFromTemplate(
   template: 'blank' | 'ruled' | 'grid' | 'cornell' | 'concept_map' | 'comparison' | 'planner',
@@ -876,6 +876,7 @@ export function createSeedWorkspace(): LumaWorkspaceState {
       sidebarWidth: 248,
       sidebarCollapsed: false,
       showInspector: true,
+      editorToolbarLayout: 'sidebar',
       targetFps: 'max',
       showFpsCounter: false,
       useDeviceFont: false,

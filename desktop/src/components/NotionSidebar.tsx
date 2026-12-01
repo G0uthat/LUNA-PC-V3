@@ -7,7 +7,7 @@ import {
   FolderKanban,
   Home,
   Library,
-  PenTool,
+  Notebook,
   Pin,
   Plus,
   Search,
@@ -114,7 +114,7 @@ export const NotionSidebar: React.FC<NotionSidebarProps> = ({
     {
       kind: 'notebooks',
       label: 'Cuadernos',
-      icon: <PenTool className="w-4 h-4 shrink-0" />,
+      icon: <Notebook className="w-4 h-4 shrink-0" />,
       count: notebooks.length,
     },
     {
@@ -415,7 +415,7 @@ export const NotionSidebar: React.FC<NotionSidebarProps> = ({
                         : 'text-[var(--luma-ink-muted)] hover:text-[var(--luma-ink)] hover:bg-[var(--luma-surface-alt)]'
                     }`}
                   >
-                    <PenTool className="w-3 h-3 shrink-0" style={{ color: nb.coverColor }} />
+                    <Notebook className="w-3 h-3 shrink-0" style={{ color: nb.coverColor }} />
                     <span className="truncate flex-1 text-left">{nb.title}</span>
                     <Pin className="w-3 h-3 opacity-50 shrink-0" />
                   </button>

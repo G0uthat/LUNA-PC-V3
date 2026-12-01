@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Eraser,
   PaintBucket,
-  PenTool,
+  Paintbrush,
   Pipette,
   Plus,
   RotateCcw,
@@ -475,7 +475,7 @@ export const BrushPanel: React.FC<BrushPanelProps> = ({
     <div className="space-y-4 text-xs">
       <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--luma-border)]">
         <div className="flex items-center gap-2 font-bold text-[var(--luma-ink)] min-w-0">
-          <PenTool className="w-4 h-4 text-[var(--luma-accent)] shrink-0" />
+          <Paintbrush className="w-4 h-4 text-[var(--luma-accent)] shrink-0" />
           <span className="truncate">Pincel · {activeTipMeta.label}</span>
         </div>
         <button

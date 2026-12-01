@@ -36,43 +36,48 @@ export interface AvatarResolveResult {
   cachedAt?: number;
 }
 
-interface MemoryObjectUrlEntry {
+interface MemoryDataUrlEntry {
   sourceUrl: string;
   version: number;
-  objectUrl: string;
+  dataUrl: string;
 }
 
-const memoryObjectUrls = new Map<string, MemoryObjectUrlEntry>();
+const memoryDataUrls = new Map<string, MemoryDataUrlEntry>();
 
 function revokeMemoryEntry(cacheKey: string): void {
-  const existing = memoryObjectUrls.get(cacheKey);
-  if (existing) {
-    try {
-      URL.revokeObjectURL(existing.objectUrl);
-    } catch {
-      // ignore
-    }
-    memoryObjectUrls.delete(cacheKey);
-  }
+  memoryDataUrls.delete(cacheKey);
 }
 
-function getOrCreateObjectUrl(record: CachedAvatarRecord): string {
-  const existing = memoryObjectUrls.get(record.cacheKey);
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error || new Error('No se pudo leer el avatar en memoria'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function getOrCreateAvatarDataUrl(record: CachedAvatarRecord): Promise<string | null> {
+  const existing = memoryDataUrls.get(record.cacheKey);
   if (
     existing &&
     existing.sourceUrl === record.sourceUrl &&
     existing.version === record.version
   ) {
-    return existing.objectUrl;
+    return existing.dataUrl;
   }
-  revokeMemoryEntry(record.cacheKey);
-  const objectUrl = URL.createObjectURL(record.blob);
-  memoryObjectUrls.set(record.cacheKey, {
-    sourceUrl: record.sourceUrl,
-    version: record.version,
-    objectUrl,
-  });
-  return objectUrl;
+  try {
+    const dataUrl = await blobToDataUrl(record.blob);
+    if (!dataUrl) return null;
+    memoryDataUrls.set(record.cacheKey, {
+      sourceUrl: record.sourceUrl,
+      version: record.version,
+      dataUrl,
+    });
+    return dataUrl;
+  } catch {
+    return null;
+  }
 }
 
 function openAvatarDb(): Promise<IDBDatabase> {
@@ -166,10 +171,10 @@ export async function putCachedAvatarBlob(params: {
     });
     db.close();
   } catch {
-    // Incluso si IndexedDB falla en modo privado estricto, devolvemos ObjectURL en memoria
+    // Incluso si IndexedDB falla en modo privado estricto, devolvemos DataURL en memoria
   }
 
-  return getOrCreateObjectUrl(record);
+  return (await getOrCreateAvatarDataUrl(record)) ?? '';
 }
 
 export async function deleteCachedAvatar(cacheKey: string): Promise<void> {
@@ -189,9 +194,7 @@ export async function deleteCachedAvatar(cacheKey: string): Promise<void> {
 }
 
 export async function clearAllCachedAvatars(): Promise<void> {
-  for (const key of Array.from(memoryObjectUrls.keys())) {
-    revokeMemoryEntry(key);
-  }
+  memoryDataUrls.clear();
   try {
     const db = await openAvatarDb();
     await new Promise<void>((resolve, reject) => {
@@ -255,7 +258,7 @@ export async function resolveAvatarWithCache(params: {
 }): Promise<AvatarResolveResult> {
   const { cacheKey, remoteUrl, version = 0, isOnline, forceRefresh = false } = params;
   const cached = await getCachedAvatarRecord(cacheKey);
-  const cachedSrc = cached ? getOrCreateObjectUrl(cached) : null;
+  const cachedSrc = cached ? await getOrCreateAvatarDataUrl(cached) : null;
 
   if (!isSafeRemoteAvatarUrl(remoteUrl)) {
     return {

@@ -9,8 +9,8 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  Notebook,
   PanelLeft,
-  PenTool,
   Plus,
   Search,
   Square,
@@ -69,7 +69,7 @@ export const TitlebarAndTabs: React.FC<TitlebarAndTabsProps> = ({
         return <FolderKanban className="w-3.5 h-3.5 shrink-0" />;
       case 'notebooks':
       case 'studio':
-        return <PenTool className="w-3.5 h-3.5 shrink-0" />;
+        return <Notebook className="w-3.5 h-3.5 shrink-0" />;
       case 'sources':
         return <Cloud className="w-3.5 h-3.5 shrink-0" />;
       case 'reader':

@@ -1,4 +1,4 @@
-import { ReadingThemeId } from './types';
+import type { ReadingThemeId } from './types.ts';
 
 export interface LumaThemeSpec {
   id: ReadingThemeId;

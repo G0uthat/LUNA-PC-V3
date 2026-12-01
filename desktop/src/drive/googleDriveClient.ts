@@ -278,6 +278,27 @@ function mapGisCallbackError(codeOrType: string, description?: string): Error {
     );
   }
 
+  if (code === 'oauth_worker_not_configured' || combined.includes('worker_url')) {
+    return new Error(
+      description ||
+        'Falta configurar la URL del Cloudflare Worker en Ajustes → Fuentes (Drive) para iniciar sesión con Google.'
+    );
+  }
+
+  if (code === 'oauth_worker_error') {
+    return new Error(
+      description ||
+        'El servidor OAuth (Cloudflare Worker) no pudo completar el intercambio de credenciales con Google.'
+    );
+  }
+
+  if (code === 'invalid_request' && (desc.includes('client_secret') || desc.includes('worker'))) {
+    return new Error(
+      description ||
+        'Falta GOOGLE_CLIENT_SECRET en el Cloudflare Worker para completar el inicio de sesión.'
+    );
+  }
+
   if (
     code === 'invalid_client' ||
     code === 'unauthorized_client' ||
@@ -719,16 +740,22 @@ export async function signInWithGoogleDrive(
       emitAuthState();
       return getDriveAuthState();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err ?? '');
-      console.error('[Luma Auth] Error en OAuth escritorio:', msg);
-      const colonIdx = msg.indexOf(':');
-      if (colonIdx > 0 && /^[a-z_]+$/i.test(msg.slice(0, colonIdx).trim())) {
-        throw mapGisCallbackError(msg.slice(0, colonIdx).trim(), msg.slice(colonIdx + 1).trim());
+      const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+      const cleanMsg = rawMsg
+        .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
+        .trim();
+      console.error('[Luma Auth] Error en OAuth escritorio:', cleanMsg);
+      const colonIdx = cleanMsg.indexOf(':');
+      if (colonIdx > 0 && /^[a-z_]+$/i.test(cleanMsg.slice(0, colonIdx).trim())) {
+        throw mapGisCallbackError(
+          cleanMsg.slice(0, colonIdx).trim(),
+          cleanMsg.slice(colonIdx + 1).trim()
+        );
       }
-      if (/^[a-z_]+$/i.test(msg.trim())) {
-        throw mapGisCallbackError(msg.trim());
+      if (/^[a-z_]+$/i.test(cleanMsg)) {
+        throw mapGisCallbackError(cleanMsg);
       }
-      throw err instanceof Error ? err : new Error(msg || 'No se pudo completar el acceso con Google.');
+      throw new Error(cleanMsg || 'No se pudo completar el acceso con Google.');
     }
   }
 

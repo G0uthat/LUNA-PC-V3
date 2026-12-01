@@ -2423,13 +2423,22 @@ export default function App() {
 
   const handleExportBackup = () => {
     const payload = JSON.stringify(workspace, null, 2);
+    const defaultName = `luma-respaldo-${new Date().toISOString().slice(0, 10)}.json`;
+    if (window.lumaDesktop?.saveExport) {
+      void window.lumaDesktop.saveExport({
+        defaultName,
+        data: payload,
+        encoding: 'utf8',
+      });
+      return;
+    }
     const blob = new Blob([payload], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `luma-respaldo-${new Date().toISOString().slice(0, 10)}.json`;
+    link.download = defaultName;
     link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
   const openSettings = (tab: SettingsTabId = 'appearance') => {

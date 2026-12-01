@@ -12,7 +12,7 @@ import {
   LayoutGrid,
   List,
   MoreVertical,
-  PenTool,
+  Notebook,
   Pin,
   Plus,
   RefreshCw,
@@ -1121,7 +1121,7 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
                   label: 'Cuadernos Visuales',
                   shortLabel: 'Cuadernos',
                   count: notebooks.length,
-                  icon: <PenTool className="w-4 h-4 shrink-0" />,
+                  icon: <Notebook className="w-4 h-4 shrink-0" />,
                 },
               ] as const
             ).map((btn) => {
@@ -1249,7 +1249,7 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
                     className="p-3 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] hover:border-[var(--luma-accent)] text-left transition-colors group"
                   >
                     <div className="flex items-center justify-between mb-1.5">
-                      <PenTool className="w-4 h-4 text-[var(--luma-accent)]" />
+                      <Notebook className="w-4 h-4 text-[var(--luma-accent)]" />
                       <Plus className="w-3.5 h-3.5 text-[var(--luma-ink-muted)] group-hover:text-[var(--luma-accent)]" />
                     </div>
                     <div className="text-xs font-semibold truncate">{tpl.name}</div>
@@ -1283,7 +1283,7 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
                       className="w-11 h-14 rounded-lg flex items-center justify-center text-white shrink-0"
                       style={{ backgroundColor: nb.coverColor }}
                     >
-                      <PenTool className="w-5 h-5" />
+                      <Notebook className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
                       <div className="text-sm font-semibold truncate">{nb.title}</div>
@@ -1341,7 +1341,7 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="w-10 h-12 rounded-lg bg-[var(--luma-accent-soft)] text-[var(--luma-accent)] flex items-center justify-center shrink-0">
-                          <PenTool className="w-4 h-4" />
+                          <Notebook className="w-4 h-4" />
                         </div>
                         <div className="min-w-0">
                           <div className="text-xs font-semibold truncate">

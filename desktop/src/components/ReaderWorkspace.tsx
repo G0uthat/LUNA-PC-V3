@@ -10,6 +10,7 @@ import {
   Circle,
   Columns2,
   Download,
+  Edit3,
   Eraser,
   ExternalLink,
   Eye,
@@ -42,7 +43,9 @@ import {
   X,
 } from 'lucide-react';
 import {
+  BlockType,
   BookmarkItem,
+  DocumentPageSetup,
   HighlightNote,
   InkStroke,
   LumaDocument,
@@ -50,6 +53,7 @@ import {
   ReaderAnnotationTool,
   ReaderFontId,
   ReaderStickyNote,
+  SlidePage,
   TextRun,
   WorkspacePreferences,
 } from '../types';
@@ -58,6 +62,34 @@ import { ViewportProfile } from '../hooks/useViewportProfile';
 import { lookupWordMeaning, WordLookupResult } from '../utils/dictionaryLookup';
 import { PdfCanvasViewer } from './PdfCanvasViewer';
 import { LottieAnimationView } from './LottieAnimationView';
+import { WordEditorToolbar } from './WordEditorToolbar';
+import { renderRichRunsPreview, WordDocumentCanvas } from './WordDocumentCanvas';
+import {
+  addTableColumn,
+  addTableRow,
+  applyStyleToBlockRuns,
+  clearRunsFormatting,
+  convertBlockType,
+  createBlankSlide,
+  createDefaultTableRows,
+  createNewSectionChapter,
+  deleteBlockInChapter,
+  editorUid,
+  findAndReplaceInDocument,
+  insertBlockAfter,
+  moveBlockInChapter,
+  recomputeDocumentMetrics,
+  removeTableColumn,
+  removeTableRow,
+  RunStylePatch,
+  summarizeTableRows,
+  toggleTableHeaderRow,
+  updateBlockInChapter,
+  updateBlockTextPreservingStyle,
+  updateSlidesWithSync,
+  updateTableCell,
+} from '../utils/documentEditorUtils';
+import { exportLumaDocumentAs } from '../utils/documentExporter';
 
 interface ReaderWorkspaceProps {
   document: LumaDocument;
@@ -109,21 +141,7 @@ const TOOL_COLORS = [
 const STICKY_COLORS = ['#FEF3C7', '#DBEAFE', '#DCFCE7', '#FCE7F3'];
 
 function renderInlineRuns(runs?: TextRun[], fallbackText?: string) {
-  if (!runs || runs.length === 0) return fallbackText ?? '';
-  return runs.map((r, i) => {
-    let content: React.ReactNode = r.text;
-    if (r.code) {
-      content = (
-        <code className="px-1 py-0.5 rounded bg-[var(--luma-surface-alt)] font-mono text-[0.9em]">
-          {content}
-        </code>
-      );
-    }
-    if (r.bold) content = <strong>{content}</strong>;
-    if (r.italic) content = <em>{content}</em>;
-    if (r.underline) content = <span className="underline underline-offset-2">{content}</span>;
-    return <React.Fragment key={i}>{content}</React.Fragment>;
-  });
+  return renderRichRunsPreview(runs, fallbackText);
 }
 
 export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
@@ -187,8 +205,18 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
     'applying' | 'reverting' | null
   >(null);
 
+  // Word-style Document Editor state
+  const [isWordEditMode, setIsWordEditMode] = useState(false);
+  const [pdfEditSubMode, setPdfEditSubMode] = useState<'annotate' | 'word'>('annotate');
+  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [selectionRange, setSelectionRange] = useState<{ start: number; end: number } | null>(null);
+  const [editUndoStack, setEditUndoStack] = useState<LumaDocument[]>([]);
+  const [editRedoStack, setEditRedoStack] = useState<LumaDocument[]>([]);
+  const [exportingTarget, setExportingTarget] = useState<string | null>(null);
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const imagePickerInputRef = useRef<HTMLInputElement>(null);
   const fadeTimerRef = useRef<number | null>(null);
   const translationFilterTimerRef = useRef<number | null>(null);
 
@@ -228,6 +256,12 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
     setInDocSearchOpen(false);
     setInDocQuery('');
     setRedoByUnit({});
+    setIsWordEditMode(false);
+    setPdfEditSubMode('annotate');
+    setSelectedBlockId(null);
+    setSelectionRange(null);
+    setEditUndoStack([]);
+    setEditRedoStack([]);
   }, [doc.id]);
 
   useEffect(() => {
@@ -719,13 +753,23 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
         if (b.text) lines.push(b.text);
       });
     }
-    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = window.document.createElement('a');
-    a.href = url;
-    a.download = `${doc.title.replace(/[^\w\s-]/g, '').slice(0, 40) || 'luma-lectura'}.md`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const mdContent = lines.join('\n');
+    const fileName = `${doc.title.replace(/[^\w\s-]/g, '').slice(0, 40) || 'luma-lectura'}.md`;
+    if (window.lumaDesktop?.saveExport) {
+      void window.lumaDesktop.saveExport({
+        defaultName: fileName,
+        data: mdContent,
+        encoding: 'utf8',
+      });
+    } else {
+      const blob = new Blob([mdContent], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = window.document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    }
     setExportToast('Exportado en Markdown (.md)');
     window.setTimeout(() => setExportToast(null), 2400);
   };
@@ -761,11 +805,123 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
     if (tool !== 'select') setToolSidebarOpen(true);
   };
 
+  const showNoticeToast = (msg: string) => {
+    setExportToast(msg);
+    window.setTimeout(() => setExportToast(null), 2600);
+  };
+
+  const commitDocEdit = (mutator: (prev: LumaDocument) => LumaDocument) => {
+    setEditUndoStack((prev) => [...prev.slice(-39), doc]);
+    setEditRedoStack([]);
+    onUpdateDocument(mutator);
+  };
+
+  const handleUndoDocEdit = () => {
+    if (editUndoStack.length === 0) return;
+    const prevDoc = editUndoStack[editUndoStack.length - 1];
+    setEditUndoStack((st) => st.slice(0, -1));
+    setEditRedoStack((st) => [...st, doc]);
+    onUpdateDocument(() => prevDoc);
+  };
+
+  const handleRedoDocEdit = () => {
+    if (editRedoStack.length === 0) return;
+    const nextDoc = editRedoStack[editRedoStack.length - 1];
+    setEditRedoStack((st) => st.slice(0, -1));
+    setEditUndoStack((st) => [...st, doc]);
+    onUpdateDocument(() => nextDoc);
+  };
+
+  const handleExportFormat = async (target: 'docx' | 'pptx' | 'pdf' | 'html' | 'md') => {
+    setExportingTarget(target);
+    try {
+      const res = await exportLumaDocumentAs(doc, target);
+      if (res.saved) {
+        showNoticeToast(`Exportado correctamente: ${res.fileName}`);
+      } else {
+        showNoticeToast('Exportación cancelada.');
+      }
+    } catch (err) {
+      showNoticeToast(err instanceof Error ? err.message : 'No se pudo exportar el archivo.');
+    } finally {
+      setExportingTarget(null);
+    }
+  };
+
+  const isSlideEditMode = Boolean(
+    isWordEditMode && doc.slides && doc.slides.length > 0 && !doc.pdfDataUrl
+  );
+  const isWordCanvasActive = Boolean(
+    isWordEditMode && (!doc.pdfDataUrl || pdfEditSubMode === 'word')
+  );
+  const editorLayout = prefs.editorToolbarLayout ?? 'sidebar';
+
+  const activeBlock: ParsedBlock | null = useMemo(() => {
+    if (!currentChapter) return null;
+    if (selectedBlockId) {
+      const found = currentChapter.blocks.find((b) => b.id === selectedBlockId);
+      if (found) return found;
+    }
+    return currentChapter.blocks[0] ?? null;
+  }, [currentChapter, selectedBlockId]);
+
+  const insertImageDataUrlIntoDoc = (dataUrl: string, altName = 'Imagen insertada') => {
+    if (isSlideEditMode) {
+      commitDocEdit((prev) =>
+        updateSlidesWithSync(prev, (slides) =>
+          slides.map((s, idx) =>
+            idx === safeUnit ? { ...s, images: [...(s.images ?? []), dataUrl] } : s
+          )
+        )
+      );
+      return;
+    }
+    const newBlk: ParsedBlock = {
+      id: editorUid('img'),
+      type: 'image',
+      text: altName,
+      imageDataUrl: dataUrl,
+      imageAlt: altName,
+    };
+    commitDocEdit((prev) => insertBlockAfter(prev, safeUnit, activeBlock?.id ?? null, newBlk));
+    setSelectedBlockId(newBlk.id);
+  };
+
+  const handlePickImageForDocument = async () => {
+    if (window.lumaDesktop?.pickFiles) {
+      try {
+        const picked = await window.lumaDesktop.pickFiles('image');
+        if (picked && picked.length > 0) {
+          const f = picked[0];
+          const ext = f.name.split('.').pop()?.toLowerCase() ?? 'png';
+          const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : `image/${ext}`;
+          insertImageDataUrlIntoDoc(`data:${mime};base64,${f.base64}`, f.name);
+        }
+        return;
+      } catch {
+        // fallback to input file below
+      }
+    }
+    imagePickerInputRef.current?.click();
+  };
+
   const activeTheme = getThemeSpec(prefs.theme);
   const applyPdfNightSoft = Boolean(prefs.pdfNightSoftFilter && activeTheme.isDark);
+  const showWordSidebar = Boolean(
+    isWordEditMode &&
+      editorLayout === 'sidebar' &&
+      !compactSplit &&
+      viewport.tier !== 'compact' &&
+      !isImmersiveFullscreen
+  );
   const showInspector =
-    prefs.showInspector && !compactSplit && viewport.tier !== 'compact' && !isImmersiveFullscreen;
+    !showWordSidebar &&
+    prefs.showInspector &&
+    !compactSplit &&
+    viewport.tier !== 'compact' &&
+    !isImmersiveFullscreen;
   const useTwoPage =
+    !isWordCanvasActive &&
     prefs.twoPageSpread &&
     viewport.canTwoPageSpread &&
     !compactSplit &&
@@ -791,10 +947,26 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const showTopClassicBar = !isImmersiveFullscreen || prefs.readerMenuStyle === 'classic';
 
   const renderParsedBlock = (block: ParsedBlock) => {
+    const blockStyle: React.CSSProperties = {
+      textAlign: block.align,
+      lineHeight: block.lineSpacing,
+      ...(block.indentPx ? { marginLeft: `${block.indentPx}px` } : {}),
+    };
+    if (block.type === 'page_break') {
+      return (
+        <div
+          key={block.id}
+          className="my-6 border-t border-dashed border-[var(--luma-border)] text-center text-[10px] text-[var(--luma-ink-muted)] pt-1 select-none"
+        >
+          Salto de página
+        </div>
+      );
+    }
     if (block.type === 'h1') {
       return (
         <h1
           key={block.id}
+          style={blockStyle}
           className="text-[1.65em] font-bold tracking-tight leading-snug mb-5 mt-2 text-[var(--luma-ink)]"
         >
           {renderInlineRuns(block.runs, block.text)}
@@ -805,6 +977,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       return (
         <h2
           key={block.id}
+          style={blockStyle}
           className="text-[1.28em] font-semibold tracking-tight mt-7 mb-3 text-[var(--luma-ink)]"
         >
           {renderInlineRuns(block.runs, block.text)}
@@ -815,6 +988,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       return (
         <h3
           key={block.id}
+          style={blockStyle}
           className="text-[1.1em] font-semibold tracking-tight mt-5 mb-2 text-[var(--luma-ink)]"
         >
           {renderInlineRuns(block.runs, block.text)}
@@ -825,6 +999,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       return (
         <blockquote
           key={block.id}
+          style={blockStyle}
           className="my-5 px-5 py-3.5 rounded-xl bg-[var(--luma-surface)] border-l-4 border-[var(--luma-accent)] border-y border-r border-y-[var(--luma-border)] border-r-[var(--luma-border)] italic text-[var(--luma-ink-muted)]"
         >
           {renderInlineRuns(block.runs, block.text)}
@@ -832,9 +1007,9 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       );
     }
     if (block.type === 'list') {
-      const indentPx = 20 + (block.listLevel ?? 0) * 18;
+      const indentPx = 20 + (block.listLevel ?? 0) * 18 + (block.indentPx ?? 0);
       return (
-        <p key={block.id} style={{ paddingLeft: `${indentPx}px` }} className="mb-2.5 relative">
+        <p key={block.id} style={{ paddingLeft: `${indentPx}px`, lineHeight: block.lineSpacing, textAlign: block.align }} className="mb-2.5 relative">
           <span
             style={{ left: `${indentPx - 16}px` }}
             className="absolute text-[var(--luma-accent)] font-bold"
@@ -846,9 +1021,9 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       );
     }
     if (block.type === 'ordered_list') {
-      const indentPx = 26 + (block.listLevel ?? 0) * 18;
+      const indentPx = 26 + (block.listLevel ?? 0) * 18 + (block.indentPx ?? 0);
       return (
-        <p key={block.id} style={{ paddingLeft: `${indentPx}px` }} className="mb-2.5 relative">
+        <p key={block.id} style={{ paddingLeft: `${indentPx}px`, lineHeight: block.lineSpacing, textAlign: block.align }} className="mb-2.5 relative">
           <span
             style={{ left: `${indentPx - 24}px` }}
             className="absolute text-[var(--luma-accent)] font-semibold tabular-nums text-[0.92em]"
@@ -916,7 +1091,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       return <hr key={block.id} className="my-6 border-[var(--luma-border)]" />;
     }
     return (
-      <p key={block.id} className="mb-4">
+      <p key={block.id} style={blockStyle} className="mb-4">
         {renderInlineRuns(block.runs, block.text)}
       </p>
     );
@@ -1043,6 +1218,50 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
 
             <button
               type="button"
+              onClick={() => {
+                setIsWordEditMode((v) => !v);
+                setActiveTool('select');
+              }}
+              title={isWordEditMode ? 'Volver al modo lectura' : 'Editar documento estilo Word'}
+              className={`h-7 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                isWordEditMode
+                  ? 'bg-[var(--luma-accent)] text-[var(--luma-on-accent)]'
+                  : 'border border-[var(--luma-border)] text-[var(--luma-ink)] hover:bg-[var(--luma-surface-alt)]'
+              }`}
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{isWordEditMode ? 'Listo' : 'Editar documento'}</span>
+            </button>
+
+            {isWordEditMode && doc.pdfDataUrl && (
+              <div className="flex items-center gap-0.5 p-0.5 rounded-md border border-[var(--luma-border)] bg-[var(--luma-bg)] text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setPdfEditSubMode('annotate')}
+                  className={`px-2 py-0.5 rounded font-medium ${
+                    pdfEditSubMode === 'annotate'
+                      ? 'bg-[var(--luma-accent-soft)] text-[var(--luma-accent)]'
+                      : 'text-[var(--luma-ink-muted)]'
+                  }`}
+                >
+                  Anotar PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPdfEditSubMode('word')}
+                  className={`px-2 py-0.5 rounded font-medium ${
+                    pdfEditSubMode === 'word'
+                      ? 'bg-[var(--luma-accent-soft)] text-[var(--luma-accent)]'
+                      : 'text-[var(--luma-ink-muted)]'
+                  }`}
+                >
+                  Editar Word
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
               onClick={() => setInDocSearchOpen((v) => !v)}
               title="Buscar dentro de este documento"
               className={`h-7 w-7 rounded-md flex items-center justify-center transition-colors ${
@@ -1099,6 +1318,168 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {/* Optional Word-style Top Toolbar / Ribbon when configured in Settings or toggled */}
+      {isWordEditMode && editorLayout === 'topbar' && (
+        <WordEditorToolbar
+          layout="topbar"
+          doc={doc}
+          activeBlock={activeBlock}
+          activeSlide={currentSlide ?? null}
+          isSlideMode={isSlideEditMode}
+          selectionRange={selectionRange}
+          canUndo={editUndoStack.length > 0}
+          canRedo={editRedoStack.length > 0}
+          exportingTarget={exportingTarget}
+          onUndo={handleUndoDocEdit}
+          onRedo={handleRedoDocEdit}
+          onToggleLayout={() => onUpdatePrefs({ editorToolbarLayout: 'sidebar' })}
+          onApplyRunStyle={(patch) => {
+            if (!activeBlock) return;
+            commitDocEdit((prev) =>
+              updateBlockInChapter(prev, safeUnit, activeBlock.id, (blk) =>
+                applyStyleToBlockRuns(blk, patch, selectionRange ?? undefined)
+              )
+            );
+          }}
+          onClearFormatting={() => {
+            if (!activeBlock) return;
+            commitDocEdit((prev) =>
+              updateBlockInChapter(prev, safeUnit, activeBlock.id, clearRunsFormatting)
+            );
+          }}
+          onConvertBlockType={(type) => {
+            if (!activeBlock) return;
+            commitDocEdit((prev) =>
+              updateBlockInChapter(prev, safeUnit, activeBlock.id, (blk) =>
+                convertBlockType(blk, type)
+              )
+            );
+          }}
+          onUpdateBlockProps={(patch) => {
+            if (!activeBlock) return;
+            commitDocEdit((prev) =>
+              updateBlockInChapter(prev, safeUnit, activeBlock.id, (blk) => ({ ...blk, ...patch }))
+            );
+          }}
+          onInsertBlock={(kind) => {
+            const newBlk: ParsedBlock =
+              kind === 'table'
+                ? {
+                    id: editorUid('tbl'),
+                    type: 'table',
+                    tableRows: createDefaultTableRows(3, 3),
+                    text: summarizeTableRows(createDefaultTableRows(3, 3)),
+                  }
+                : { id: editorUid('b'), type: kind, text: '' };
+            commitDocEdit((prev) =>
+              insertBlockAfter(prev, safeUnit, activeBlock?.id ?? null, newBlk)
+            );
+            setSelectedBlockId(newBlk.id);
+          }}
+          onInsertImage={() => void handlePickImageForDocument()}
+          onAddSection={() => {
+            const { doc: nextDoc, newIndex } = createNewSectionChapter(doc);
+            commitDocEdit(() => nextDoc);
+            setUnitIndex(newIndex);
+          }}
+          onTableAction={(action) => {
+            if (!activeBlock || activeBlock.type !== 'table') return;
+            commitDocEdit((prev) =>
+              updateBlockInChapter(prev, safeUnit, activeBlock.id, (blk) => {
+                if (action === 'addRow') return addTableRow(blk);
+                if (action === 'removeRow') return removeTableRow(blk);
+                if (action === 'addCol') return addTableColumn(blk);
+                if (action === 'removeCol') return removeTableColumn(blk);
+                return toggleTableHeaderRow(blk);
+              })
+            );
+          }}
+          onUpdatePageSetup={(patch) =>
+            commitDocEdit((prev) => ({
+              ...prev,
+              pageSetup: {
+                pageSize: prev.pageSetup?.pageSize ?? 'A4',
+                orientation: prev.pageSetup?.orientation ?? 'portrait',
+                marginPreset: prev.pageSetup?.marginPreset ?? 'normal',
+                ...prev.pageSetup,
+                ...patch,
+              },
+              updatedAt: Date.now(),
+            }))
+          }
+          onUpdateSlide={(patch) =>
+            commitDocEdit((prev) =>
+              updateSlidesWithSync(prev, (slides) =>
+                slides.map((s, idx) => (idx === safeUnit ? { ...s, ...patch } : s))
+              )
+            )
+          }
+          onSlideAction={(action) => {
+            if (action === 'addImage') {
+              void handlePickImageForDocument();
+              return;
+            }
+            commitDocEdit((prev) =>
+              updateSlidesWithSync(prev, (slides) => {
+                if (action === 'add') {
+                  const created = createBlankSlide(slides.length);
+                  return [...slides.slice(0, safeUnit + 1), created, ...slides.slice(safeUnit + 1)];
+                }
+                if (action === 'duplicate') {
+                  const cur = slides[safeUnit];
+                  if (!cur) return slides;
+                  const dup: SlidePage = { ...cur, id: editorUid('slide'), title: `${cur.title} (copia)` };
+                  return [...slides.slice(0, safeUnit + 1), dup, ...slides.slice(safeUnit + 1)];
+                }
+                if (action === 'delete') {
+                  if (slides.length <= 1) return slides;
+                  const next = slides.filter((_, idx) => idx !== safeUnit);
+                  setUnitIndex(Math.min(safeUnit, next.length - 1));
+                  return next;
+                }
+                if (action === 'moveUp' && safeUnit > 0) {
+                  const copy = [...slides];
+                  [copy[safeUnit - 1], copy[safeUnit]] = [copy[safeUnit], copy[safeUnit - 1]];
+                  setUnitIndex(safeUnit - 1);
+                  return copy;
+                }
+                if (action === 'moveDown' && safeUnit < slides.length - 1) {
+                  const copy = [...slides];
+                  [copy[safeUnit + 1], copy[safeUnit]] = [copy[safeUnit], copy[safeUnit + 1]];
+                  setUnitIndex(safeUnit + 1);
+                  return copy;
+                }
+                if (action === 'addTable') {
+                  return slides.map((s, idx) =>
+                    idx === safeUnit
+                      ? {
+                          ...s,
+                          tables: [
+                            ...(s.tables ?? []),
+                            [
+                              ['Columna 1', 'Columna 2', 'Columna 3'],
+                              ['Dato A', 'Dato B', 'Dato C'],
+                            ],
+                          ],
+                        }
+                      : s
+                  );
+                }
+                return slides;
+              })
+            );
+          }}
+          onFindAndReplace={(q, rep, cs) => {
+            const { doc: nextDoc, replacements } = findAndReplaceInDocument(doc, q, rep, {
+              caseSensitive: cs,
+            });
+            if (replacements > 0) commitDocEdit(() => nextDoc);
+            return replacements;
+          }}
+          onExportAs={(target) => void handleExportFormat(target)}
+        />
       )}
 
       {/* Dynamic Island Capsule (when readerMenuStyle === 'island' OR when in Immersive Fullscreen) */}
@@ -1860,8 +2241,84 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
           >
             {/* Relative Wrapper for Document Content + Drawing Layer + Sticky Notes */}
             <div className="relative mx-auto w-full max-w-[1080px]">
-              {/* 1. TRUE NATIVE PDF.JS CANVAS VIEWER (faithfully renders PDF pages, never skipped!) */}
-              {doc.pdfDataUrl ? (
+              {isWordCanvasActive ? (
+                <WordDocumentCanvas
+                  doc={doc}
+                  chapter={currentChapter}
+                  chapterIndex={safeUnit}
+                  totalChapters={doc.chapters.length}
+                  activeSlide={currentSlide}
+                  slideIndex={safeUnit}
+                  isSlideMode={isSlideEditMode}
+                  zoomPct={readerZoomPct}
+                  fontCss={readerFontCss}
+                  baseFontSizePx={prefs.fontSizePx}
+                  selectedBlockId={selectedBlockId}
+                  onSelectBlock={setSelectedBlockId}
+                  onSelectionRangeChange={setSelectionRange}
+                  onUpdateBlockText={(blockId, text) =>
+                    commitDocEdit((prev) =>
+                      updateBlockInChapter(prev, safeUnit, blockId, (blk) =>
+                        updateBlockTextPreservingStyle(blk, text)
+                      )
+                    )
+                  }
+                  onUpdateTableCell={(blockId, rowIdx, colIdx, text) =>
+                    commitDocEdit((prev) =>
+                      updateBlockInChapter(prev, safeUnit, blockId, (blk) =>
+                        updateTableCell(blk, rowIdx, colIdx, text)
+                      )
+                    )
+                  }
+                  onUpdateImageAlt={(blockId, alt) =>
+                    commitDocEdit((prev) =>
+                      updateBlockInChapter(prev, safeUnit, blockId, (blk) => ({
+                        ...blk,
+                        imageAlt: alt,
+                        text: alt || 'Imagen',
+                      }))
+                    )
+                  }
+                  onMoveBlock={(blockId, dir) =>
+                    commitDocEdit((prev) => moveBlockInChapter(prev, safeUnit, blockId, dir))
+                  }
+                  onDeleteBlock={(blockId) => {
+                    commitDocEdit((prev) => deleteBlockInChapter(prev, safeUnit, blockId));
+                    if (selectedBlockId === blockId) setSelectedBlockId(null);
+                  }}
+                  onInsertBlockAfter={(afterBlockId, kind = 'p') => {
+                    const newBlk: ParsedBlock = { id: editorUid('b'), type: kind, text: '' };
+                    commitDocEdit((prev) =>
+                      insertBlockAfter(prev, safeUnit, afterBlockId || null, newBlk)
+                    );
+                    setSelectedBlockId(newBlk.id);
+                  }}
+                  onApplyRunStyle={(blockId, patch) => {
+                    commitDocEdit((prev) =>
+                      updateBlockInChapter(prev, safeUnit, blockId, (blk) =>
+                        applyStyleToBlockRuns(blk, patch, selectionRange ?? undefined)
+                      )
+                    );
+                  }}
+                  onUpdateSlide={(patch) =>
+                    commitDocEdit((prev) =>
+                      updateSlidesWithSync(prev, (slides) =>
+                        slides.map((s, idx) => (idx === safeUnit ? { ...s, ...patch } : s))
+                      )
+                    )
+                  }
+                  onSelectSlideIndex={(idx) => goToUnit(idx)}
+                  onAddSlide={() => {
+                    commitDocEdit((prev) =>
+                      updateSlidesWithSync(prev, (slides) => [
+                        ...slides,
+                        createBlankSlide(slides.length),
+                      ])
+                    );
+                    setUnitIndex((doc.slides?.length ?? 0));
+                  }}
+                />
+              ) : doc.pdfDataUrl ? (
                 <PdfCanvasViewer
                   pdfDataUrl={doc.pdfDataUrl}
                   pageNumber={safeUnit + 1}
@@ -2214,6 +2671,168 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
           </div>
         </div>
 
+        {/* Right-side Word Properties Panel (default editorToolbarLayout: 'sidebar') */}
+        {showWordSidebar && (
+          <WordEditorToolbar
+            layout="sidebar"
+            doc={doc}
+            activeBlock={activeBlock}
+            activeSlide={currentSlide ?? null}
+            isSlideMode={isSlideEditMode}
+            selectionRange={selectionRange}
+            canUndo={editUndoStack.length > 0}
+            canRedo={editRedoStack.length > 0}
+            exportingTarget={exportingTarget}
+            onUndo={handleUndoDocEdit}
+            onRedo={handleRedoDocEdit}
+            onToggleLayout={() => onUpdatePrefs({ editorToolbarLayout: 'topbar' })}
+            onApplyRunStyle={(patch) => {
+              if (!activeBlock) return;
+              commitDocEdit((prev) =>
+                updateBlockInChapter(prev, safeUnit, activeBlock.id, (blk) =>
+                  applyStyleToBlockRuns(blk, patch, selectionRange ?? undefined)
+                )
+              );
+            }}
+            onClearFormatting={() => {
+              if (!activeBlock) return;
+              commitDocEdit((prev) =>
+                updateBlockInChapter(prev, safeUnit, activeBlock.id, clearRunsFormatting)
+              );
+            }}
+            onConvertBlockType={(type) => {
+              if (!activeBlock) return;
+              commitDocEdit((prev) =>
+                updateBlockInChapter(prev, safeUnit, activeBlock.id, (blk) =>
+                  convertBlockType(blk, type)
+                )
+              );
+            }}
+            onUpdateBlockProps={(patch) => {
+              if (!activeBlock) return;
+              commitDocEdit((prev) =>
+                updateBlockInChapter(prev, safeUnit, activeBlock.id, (blk) => ({ ...blk, ...patch }))
+              );
+            }}
+            onInsertBlock={(kind) => {
+              const newBlk: ParsedBlock =
+                kind === 'table'
+                  ? {
+                      id: editorUid('tbl'),
+                      type: 'table',
+                      tableRows: createDefaultTableRows(3, 3),
+                      text: summarizeTableRows(createDefaultTableRows(3, 3)),
+                    }
+                  : { id: editorUid('b'), type: kind, text: '' };
+              commitDocEdit((prev) =>
+                insertBlockAfter(prev, safeUnit, activeBlock?.id ?? null, newBlk)
+              );
+              setSelectedBlockId(newBlk.id);
+            }}
+            onInsertImage={() => void handlePickImageForDocument()}
+            onAddSection={() => {
+              const { doc: nextDoc, newIndex } = createNewSectionChapter(doc);
+              commitDocEdit(() => nextDoc);
+              setUnitIndex(newIndex);
+            }}
+            onTableAction={(action) => {
+              if (!activeBlock || activeBlock.type !== 'table') return;
+              commitDocEdit((prev) =>
+                updateBlockInChapter(prev, safeUnit, activeBlock.id, (blk) => {
+                  if (action === 'addRow') return addTableRow(blk);
+                  if (action === 'removeRow') return removeTableRow(blk);
+                  if (action === 'addCol') return addTableColumn(blk);
+                  if (action === 'removeCol') return removeTableColumn(blk);
+                  return toggleTableHeaderRow(blk);
+                })
+              );
+            }}
+            onUpdatePageSetup={(patch) =>
+              commitDocEdit((prev) => ({
+                ...prev,
+                pageSetup: {
+                  pageSize: prev.pageSetup?.pageSize ?? 'A4',
+                  orientation: prev.pageSetup?.orientation ?? 'portrait',
+                  marginPreset: prev.pageSetup?.marginPreset ?? 'normal',
+                  ...prev.pageSetup,
+                  ...patch,
+                },
+                updatedAt: Date.now(),
+              }))
+            }
+            onUpdateSlide={(patch) =>
+              commitDocEdit((prev) =>
+                updateSlidesWithSync(prev, (slides) =>
+                  slides.map((s, idx) => (idx === safeUnit ? { ...s, ...patch } : s))
+                )
+              )
+            }
+            onSlideAction={(action) => {
+              if (action === 'addImage') {
+                void handlePickImageForDocument();
+                return;
+              }
+              commitDocEdit((prev) =>
+                updateSlidesWithSync(prev, (slides) => {
+                  if (action === 'add') {
+                    const created = createBlankSlide(slides.length);
+                    return [...slides.slice(0, safeUnit + 1), created, ...slides.slice(safeUnit + 1)];
+                  }
+                  if (action === 'duplicate') {
+                    const cur = slides[safeUnit];
+                    if (!cur) return slides;
+                    const dup: SlidePage = { ...cur, id: editorUid('slide'), title: `${cur.title} (copia)` };
+                    return [...slides.slice(0, safeUnit + 1), dup, ...slides.slice(safeUnit + 1)];
+                  }
+                  if (action === 'delete') {
+                    if (slides.length <= 1) return slides;
+                    const next = slides.filter((_, idx) => idx !== safeUnit);
+                    setUnitIndex(Math.min(safeUnit, next.length - 1));
+                    return next;
+                  }
+                  if (action === 'moveUp' && safeUnit > 0) {
+                    const copy = [...slides];
+                    [copy[safeUnit - 1], copy[safeUnit]] = [copy[safeUnit], copy[safeUnit - 1]];
+                    setUnitIndex(safeUnit - 1);
+                    return copy;
+                  }
+                  if (action === 'moveDown' && safeUnit < slides.length - 1) {
+                    const copy = [...slides];
+                    [copy[safeUnit + 1], copy[safeUnit]] = [copy[safeUnit], copy[safeUnit + 1]];
+                    setUnitIndex(safeUnit + 1);
+                    return copy;
+                  }
+                  if (action === 'addTable') {
+                    return slides.map((s, idx) =>
+                      idx === safeUnit
+                        ? {
+                            ...s,
+                            tables: [
+                              ...(s.tables ?? []),
+                              [
+                                ['Columna 1', 'Columna 2', 'Columna 3'],
+                                ['Dato A', 'Dato B', 'Dato C'],
+                              ],
+                            ],
+                          }
+                        : s
+                    );
+                  }
+                  return slides;
+                })
+              );
+            }}
+            onFindAndReplace={(q, rep, cs) => {
+              const { doc: nextDoc, replacements } = findAndReplaceInDocument(doc, q, rep, {
+                caseSensitive: cs,
+              });
+              if (replacements > 0) commitDocEdit(() => nextDoc);
+              return replacements;
+            }}
+            onExportAs={(target) => void handleExportFormat(target)}
+          />
+        )}
+
         {/* Right Notion-Style Collapsible Reading Inspector */}
         {showInspector && (
           <aside
@@ -2476,6 +3095,26 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
           </aside>
         )}
       </div>
+
+      {/* Hidden image input fallback for browser/PWA */}
+      <input
+        ref={imagePickerInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (typeof reader.result === 'string') {
+              insertImageDataUrlIntoDoc(reader.result, file.name);
+            }
+          };
+          reader.readAsDataURL(file);
+          e.target.value = '';
+        }}
+      />
 
       {/* Export confirmation toast */}
       {exportToast && (

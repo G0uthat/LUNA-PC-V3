@@ -3,6 +3,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ClipboardCheck,
   Cloud,
   Copy,
   Download,
@@ -20,8 +21,8 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Notebook,
   Palette,
-  PenTool,
   Plus,
   RefreshCw,
   Settings,
@@ -32,6 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  EditorToolbarLayout,
   ImmersiveFadeSpeed,
   InterfaceDensity,
   ReaderFontId,
@@ -44,6 +46,7 @@ import { ViewportProfile } from '../hooks/useViewportProfile';
 import { LumaBrandLogo } from './LumaBrandLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 import { LottieAnimationView } from './LottieAnimationView';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
 import {
   DriveAuthState,
   DriveSource,
@@ -60,6 +63,7 @@ export type SettingsTabId =
   | 'immersive'
   | 'dictionary'
   | 'privacy'
+  | 'diagnostics'
   | 'about';
 
 interface SettingsModalProps {
@@ -159,6 +163,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [driveStatusMsg, setDriveStatusMsg] = useState<string | null>(null);
   const [driveErrorMsg, setDriveErrorMsg] = useState<string | null>(null);
   const [migratingSourceId, setMigratingSourceId] = useState<string | null>(null);
+  const [workerUrlInput, setWorkerUrlInput] = useState('');
+  const [workerUrlBusy, setWorkerUrlBusy] = useState(false);
+
+  const isElectronDriveBridge =
+    typeof window !== 'undefined' && Boolean(window.lumaDesktop?.setOAuthWorkerUrl);
 
   const legacySources = driveSources.filter((s) => !s.managedRole);
   const librosSource = driveSources.find((s) => s.managedRole === 'libros');
@@ -168,6 +177,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (open) {
       setTab(initialTab);
       setDriveErrorMsg(null);
+      if (typeof window !== 'undefined' && window.lumaDesktop?.getOAuthWorkerUrl) {
+        void window.lumaDesktop
+          .getOAuthWorkerUrl()
+          .then((url) => setWorkerUrlInput(url || ''))
+          .catch(() => undefined);
+      }
     }
   }, [open, initialTab]);
 
@@ -208,6 +223,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'immersive', label: 'Modo Inmersivo', icon: <EyeOff className="w-4 h-4 shrink-0" /> },
     { id: 'dictionary', label: 'Diccionario', icon: <Languages className="w-4 h-4 shrink-0" /> },
     { id: 'privacy', label: 'Privacidad', icon: <ShieldCheck className="w-4 h-4 shrink-0" /> },
+    { id: 'diagnostics', label: 'Diagnóstico y Pruebas', icon: <ClipboardCheck className="w-4 h-4 shrink-0" /> },
     { id: 'about', label: 'Acerca de Luma', icon: <Info className="w-4 h-4 shrink-0" /> },
   ];
 
@@ -732,7 +748,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           typeof cuadernosSource?.fileCount === 'number'
                             ? `${cuadernosSource.fileCount} cuaderno(s)`
                             : undefined,
-                        icon: <PenTool className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />,
+                        icon: <Notebook className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />,
                       },
                       {
                         key: 'series',
@@ -798,6 +814,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {(driveErrorMsg || syncError) && (
                     <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-400">
                       Error al sincronizar: {driveErrorMsg || syncError}
+                    </div>
+                  )}
+
+                  {isElectronDriveBridge && (
+                    <div className="pt-3 border-t border-[var(--luma-border)] space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[var(--luma-ink)]">
+                          Servidor OAuth (Cloudflare Worker)
+                        </span>
+                        <span className="text-[11px] text-[var(--luma-ink-muted)]">
+                          {workerUrlInput ? 'Configurado' : 'Pendiente de URL'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[var(--luma-ink-muted)] leading-relaxed">
+                        Guarda de forma segura tu <code className="font-mono">GOOGLE_CLIENT_SECRET</code> fuera del instalador. Pega la URL publicada con <code className="font-mono">wrangler deploy</code>.
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="url"
+                          value={workerUrlInput}
+                          onChange={(e) => setWorkerUrlInput(e.target.value)}
+                          placeholder="https://luma-oauth-worker.tu-subdominio.workers.dev"
+                          className="flex-1 h-9 px-3 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] text-xs font-mono outline-none focus:border-[var(--luma-accent)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={workerUrlBusy}
+                          onClick={async () => {
+                            if (!window.lumaDesktop?.setOAuthWorkerUrl) return;
+                            setWorkerUrlBusy(true);
+                            setDriveErrorMsg(null);
+                            setDriveStatusMsg(null);
+                            try {
+                              const res = await window.lumaDesktop.setOAuthWorkerUrl(workerUrlInput);
+                              setWorkerUrlInput(res.workerUrl);
+                              setDriveStatusMsg(
+                                res.workerUrl
+                                  ? 'URL del Cloudflare Worker guardada. Ya puedes iniciar sesión con Google.'
+                                  : 'URL personalizada eliminada.'
+                              );
+                            } catch (err) {
+                              setDriveErrorMsg(
+                                err instanceof Error ? err.message : 'No se pudo guardar la URL del Worker.'
+                              );
+                            } finally {
+                              setWorkerUrlBusy(false);
+                            }
+                          }}
+                          className="h-9 px-3.5 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-surface)] hover:bg-[var(--luma-surface-alt)] text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                        >
+                          {workerUrlBusy ? 'Guardando...' : 'Guardar URL'}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </section>
@@ -1003,6 +1072,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </button>
                       );
                     })}
+                  </div>
+
+                  {/* Word Editor Toolbar Placement (Sidebar vs Topbar) */}
+                  <div className="pt-3 border-t border-[var(--luma-border)] space-y-2.5">
+                    <div>
+                      <div className="text-xs font-bold">Barra de herramientas del editor Word</div>
+                      <div className="text-[11px] text-[var(--luma-ink-muted)] mt-0.5">
+                        Elige dónde mostrar formato, tablas, página y exportación al editar un documento.
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {(
+                        [
+                          {
+                            id: 'sidebar',
+                            title: 'Panel lateral derecho',
+                            desc: 'Inspector ordenado a la derecha (predeterminado)',
+                          },
+                          {
+                            id: 'topbar',
+                            title: 'Barra superior estilo Word',
+                            desc: 'Cinta horizontal fija debajo de la barra superior',
+                          },
+                        ] as Array<{ id: EditorToolbarLayout; title: string; desc: string }>
+                      ).map((opt) => {
+                        const active = (prefs.editorToolbarLayout ?? 'sidebar') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onUpdatePrefs({ editorToolbarLayout: opt.id })}
+                            className={`p-3 rounded-xl border text-left transition-colors ${
+                              active
+                                ? 'border-[var(--luma-accent)] bg-[var(--luma-accent-soft)] ring-1 ring-[var(--luma-accent)]'
+                                : 'border-[var(--luma-border)] bg-[var(--luma-bg)] hover:bg-[var(--luma-surface-alt)]'
+                            }`}
+                          >
+                            <div className="text-xs font-bold flex items-center justify-between gap-2">
+                              <span>{opt.title}</span>
+                              {active && <Check className="w-3.5 h-3.5 text-[var(--luma-accent)] shrink-0" />}
+                            </div>
+                            <div className="text-[11px] text-[var(--luma-ink-muted)] mt-0.5">
+                              {opt.desc}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   {/* Dropdown Menu Scale */}
@@ -1480,7 +1597,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {/* TAB 7: ACERCA DE LUMA, DISCORD, ACTUALIZACIONES, ATAJOS Y RESPALDO */}
+            {/* TAB 7: DIAGNÓSTICO Y PRUEBAS */}
+            {tab === 'diagnostics' && <DiagnosticsPanel prefs={prefs} />}
+
+            {/* TAB 8: ACERCA DE LUMA, DISCORD, ACTUALIZACIONES, ATAJOS Y RESPALDO */}
             {tab === 'about' && (
               <div className="space-y-5">
                 {/* Brand Lockup */}
